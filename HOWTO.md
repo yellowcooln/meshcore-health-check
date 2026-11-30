@@ -698,6 +698,15 @@ mean every currently published version has been considered. Recheck immediately
 before release. After approved updates, run the syntax, unit/API and browser
 suites and build the production image with `docker build --pull .`; the floating
 `node:24-slim` base receives patch updates without changing the Dockerfile.
+The build also upgrades installed Debian packages from the configured security
+repositories, because even a current Node image can contain older OS packages.
+For release verification, use a fresh build (`docker build --pull --no-cache .`)
+and scan the resulting image, not just the application lockfile. Hosted image
+publishing also pulls the base and disables build-cache reuse so security-package
+installation is repeated for each published build. Package managers
+are build-only: the runtime image removes npm, npx and Yarn after `npm ci` and
+starts directly with `node server.js`. Run npm checks in the Node 24 development
+or disposable test environment rather than expecting npm inside the runtime.
 MapLibre updates must also advance the exact PWA worker URL, independent cache
 revision and renderer/installed-worker regression tests. No check can prevent
 a dependency publisher from issuing another release afterward.
