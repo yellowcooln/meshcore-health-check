@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- updated MapLibre GL JS to 6.20.0 for map rendering, attribution sanitization
+  and interaction fixes; advanced the PWA cache and exact versioned worker URL
+  together so installed apps retain offline worker loading after upgrading
+- no new environment settings or data migration; preserve existing `.env`,
+  Compose overrides and persistent data when upgrading
+
 ## v1.4.2
 
 - added the MIT license and matching package metadata, clarifying permissions

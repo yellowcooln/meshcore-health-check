@@ -139,7 +139,7 @@ cp .env.example .env
 See [ENVIRONMENT.md](ENVIRONMENT.md) for the full variable reference.
 
 The dark coverage map uses OpenFreeMap by default; no API key is needed. MapLibre
-6.16.0 and its Leaflet bridge are served locally as ordered modules, including
+6.20.0 and its Leaflet bridge are served locally as ordered modules, including
 the self-contained same-origin module worker. The PWA precaches its exact
 versioned URL for offline worker loading. The browser fetches the style,
 tiles, sprites and fonts from `tiles.openfreemap.org`. Light mode uses
@@ -646,7 +646,7 @@ The following runtime details accompany the deployment instructions.
 - `CORESCOPE_URL` changes the matched message-hash link to CoreScope
   `#/packets/<hash>` routes.
 - Dark maps default to keyless OpenFreeMap via locally served MapLibre GL JS
-  6.16.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
+  6.20.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
   `tiles.openfreemap.org`; full provider/data attribution stays visible.
   `CARTO_BASEMAP_KEY` optionally selects CARTO Dark Matter raster tiles instead.
   Those tile images send only the site origin for CARTO hostname authorization;
@@ -662,7 +662,7 @@ The following runtime details accompany the deployment instructions.
 
 ### Runtime and dependency maintenance
 
-MapLibre is pinned to 6.16.0, retaining the attribution sanitizer fix for
+MapLibre is pinned to 6.20.0, retaining the attribution sanitizer fix for
 GHSA-jrc7-96c5-q579. Its ESM renderer and self-contained native module worker
 are served locally; the loader initializes the Leaflet bridge before the app.
 The PWA precaches the exact versioned worker URL; the deprecated empty shared
