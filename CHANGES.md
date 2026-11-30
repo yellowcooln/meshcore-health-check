@@ -5,6 +5,11 @@
 - updated MapLibre GL JS to 6.20.0 for map rendering, attribution sanitization
   and interaction fixes; advanced the PWA cache and exact versioned worker URL
   together so installed apps retain offline worker loading after upgrading
+- updated MQTT to 5.17.0 for secure-transport and malformed-packet handling
+  fixes, ws to 8.23.1 for WebSocket parsing/error fixes, and compatible
+  transitive dependencies; retained Node 24 and existing parent version ranges
+- documented a registry, lockfile and container freshness sweep before release;
+  weekly Dependabot proposals are not a complete pre-release update inventory
 - no new environment settings or data migration; preserve existing `.env`,
   Compose overrides and persistent data when upgrading
 

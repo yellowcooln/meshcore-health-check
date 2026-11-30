@@ -681,6 +681,27 @@ on Node 24; patch/minor updates remain enabled. Runtime-major migrations require
 manual review. GitHub reads this policy from `main`, and security-update PRs
 still target the default branch. Security alerts close after fixes reach `main`.
 
+Before preparing a release, check the registry directly under Node 24 rather
+than relying only on open Dependabot PRs:
+
+```bash
+npm ci
+npm outdated
+npm outdated --all
+npm audit
+```
+
+Review compatible lockfile updates as well as direct packages; do not force
+transitive majors beyond their parent ranges. Dependabot runs weekly and may
+filter very recent versions through a cooldown, so an empty PR list does not
+mean every currently published version has been considered. Recheck immediately
+before release. After approved updates, run the syntax, unit/API and browser
+suites and build the production image with `docker build --pull .`; the floating
+`node:24-slim` base receives patch updates without changing the Dockerfile.
+MapLibre updates must also advance the exact PWA worker URL, independent cache
+revision and renderer/installed-worker regression tests. No check can prevent
+a dependency publisher from issuing another release afterward.
+
 
 ### Decoder
 
