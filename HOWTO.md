@@ -139,7 +139,7 @@ cp .env.example .env
 See [ENVIRONMENT.md](ENVIRONMENT.md) for the full variable reference.
 
 The dark coverage map uses OpenFreeMap by default; no API key is needed. MapLibre
-6.16.0 and its Leaflet bridge are served locally as ordered modules, including
+6.20.0 and its Leaflet bridge are served locally as ordered modules, including
 the self-contained same-origin module worker. The PWA precaches its exact
 versioned URL for offline worker loading. The browser fetches the style,
 tiles, sprites and fonts from `tiles.openfreemap.org`. Light mode uses
@@ -186,6 +186,21 @@ docker compose up -d --build
 ```
 
 5. Open `http://localhost:3090` or put the service behind your reverse proxy.
+
+## Upgrading to v1.4.3
+
+This dependency/security maintenance release adds no environment settings or
+data migration. Preserve `.env`, Compose overrides, logo mounts and persistent
+data. From the selected v1.4.3 source revision, run
+`docker compose build --pull --no-cache mesh-health-check`, then
+`docker compose up -d --no-build --pull never --force-recreate mesh-health-check`.
+For image-only installs, select an actually published v1.4.3 image tag, pull it,
+then use the same recreate command; preparing the version on `dev` does not
+create a release tag. Verify `/api/bootstrap` reports `site.version: 1.4.3`.
+Reload installed apps after service-worker activation so the upgraded renderer
+and its exact versioned worker are cached together. The runtime starts directly
+with Node 24 and no longer includes npm/Yarn; run npm checks in the development
+or disposable test environment. The older-release checklists below still apply.
 
 ## Upgrading to v1.4.2
 
@@ -646,7 +661,7 @@ The following runtime details accompany the deployment instructions.
 - `CORESCOPE_URL` changes the matched message-hash link to CoreScope
   `#/packets/<hash>` routes.
 - Dark maps default to keyless OpenFreeMap via locally served MapLibre GL JS
-  6.16.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
+  6.20.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
   `tiles.openfreemap.org`; full provider/data attribution stays visible.
   `CARTO_BASEMAP_KEY` optionally selects CARTO Dark Matter raster tiles instead.
   Those tile images send only the site origin for CARTO hostname authorization;
@@ -662,7 +677,7 @@ The following runtime details accompany the deployment instructions.
 
 ### Runtime and dependency maintenance
 
-MapLibre is pinned to 6.16.0, retaining the attribution sanitizer fix for
+MapLibre is pinned to 6.20.0, retaining the attribution sanitizer fix for
 GHSA-jrc7-96c5-q579. Its ESM renderer and self-contained native module worker
 are served locally; the loader initializes the Leaflet bridge before the app.
 The PWA precaches the exact versioned worker URL; the deprecated empty shared
@@ -680,6 +695,36 @@ for version updates. Node image major updates are ignored so the runtime stays
 on Node 24; patch/minor updates remain enabled. Runtime-major migrations require
 manual review. GitHub reads this policy from `main`, and security-update PRs
 still target the default branch. Security alerts close after fixes reach `main`.
+
+Before preparing a release, check the registry directly under Node 24 rather
+than relying only on open Dependabot PRs:
+
+```bash
+npm ci
+npm outdated
+npm outdated --all
+npm audit
+```
+
+Review compatible lockfile updates as well as direct packages; do not force
+transitive majors beyond their parent ranges. Dependabot runs weekly and may
+filter very recent versions through a cooldown, so an empty PR list does not
+mean every currently published version has been considered. Recheck immediately
+before release. After approved updates, run the syntax, unit/API and browser
+suites and build the production image with `docker build --pull .`; the floating
+`node:24-slim` base receives patch updates without changing the Dockerfile.
+The build also upgrades installed Debian packages from the configured security
+repositories, because even a current Node image can contain older OS packages.
+For release verification, use a fresh build (`docker build --pull --no-cache .`)
+and scan the resulting image, not just the application lockfile. Hosted image
+publishing also pulls the base and disables build-cache reuse so security-package
+installation is repeated for each published build. Package managers
+are build-only: the runtime image removes npm, npx and Yarn after `npm ci` and
+starts directly with `node server.js`. Run npm checks in the Node 24 development
+or disposable test environment rather than expecting npm inside the runtime.
+MapLibre updates must also advance the exact PWA worker URL, independent cache
+revision and renderer/installed-worker regression tests. No check can prevent
+a dependency publisher from issuing another release afterward.
 
 
 ### Decoder

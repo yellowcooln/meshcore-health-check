@@ -1,6 +1,6 @@
 {
   "name": "mesh-health-check",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
@@ -15,17 +15,17 @@
     "dev": "node --watch server.js"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0"
+    "@playwright/test": "^1.65.1"
   },
   "dependencies": {
     "@maplibre/maplibre-gl-leaflet": "0.1.4",
     "@michaelhart/meshcore-decoder": "^0.3.0",
-    "dotenv": "^18.0.9",
+    "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "leaflet": "^1.9.4",
-    "maplibre-gl": "6.16.0",
-    "mqtt": "^5.16.1",
-    "ws": "^8.22.0",
+    "maplibre-gl": "6.20.0",
+    "mqtt": "^5.17.0",
+    "ws": "^8.23.1",
     "yaml": "^2.9.1"
   },
   "engines": {
