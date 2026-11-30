@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v1.4.3
 
 - updated MapLibre GL JS to 6.20.0 for map rendering, attribution sanitization
   and interaction fixes; advanced the PWA cache and exact versioned worker URL

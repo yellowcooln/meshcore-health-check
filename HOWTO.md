@@ -187,6 +187,21 @@ docker compose up -d --build
 
 5. Open `http://localhost:3090` or put the service behind your reverse proxy.
 
+## Upgrading to v1.4.3
+
+This dependency/security maintenance release adds no environment settings or
+data migration. Preserve `.env`, Compose overrides, logo mounts and persistent
+data. From the selected v1.4.3 source revision, run
+`docker compose build --pull --no-cache mesh-health-check`, then
+`docker compose up -d --no-build --pull never --force-recreate mesh-health-check`.
+For image-only installs, select an actually published v1.4.3 image tag, pull it,
+then use the same recreate command; preparing the version on `dev` does not
+create a release tag. Verify `/api/bootstrap` reports `site.version: 1.4.3`.
+Reload installed apps after service-worker activation so the upgraded renderer
+and its exact versioned worker are cached together. The runtime starts directly
+with Node 24 and no longer includes npm/Yarn; run npm checks in the development
+or disposable test environment. The older-release checklists below still apply.
+
 ## Upgrading to v1.4.2
 
 This maintenance release retains the v1.4.1 dependency/security fixes and adds
