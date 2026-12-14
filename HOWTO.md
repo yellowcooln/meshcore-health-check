@@ -187,6 +187,21 @@ docker compose up -d --build
 
 5. Open `http://localhost:3090` or put the service behind your reverse proxy.
 
+## Upgrading to v1.4.4
+
+Keep the existing `.env`, Compose overrides, logo mounts and persistent data.
+No configuration changes or data migration are required. For a source install,
+check out the v1.4.4 revision and run `docker compose build mesh-health-check`.
+For an image-only install, select the v1.4.4 tag once published and run
+`docker compose pull mesh-health-check` instead. In either case, recreate with
+`docker compose up -d --no-build --pull never --force-recreate mesh-health-check`.
+Verify that `/api/bootstrap` reports `site.version: 1.4.4`. Reload open tabs and
+installed apps after the service worker activates to pick up the new refresh logic.
+
+Receipt counts still include repeated observations. Live snapshots are grouped
+at most once per second, with a final update after a burst. Expired results
+stay in tab history until retention ends without continuing to poll the server.
+
 ## Upgrading to v1.4.3
 
 This dependency/security maintenance release adds no environment settings or
