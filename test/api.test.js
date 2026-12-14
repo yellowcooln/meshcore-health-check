@@ -322,6 +322,68 @@ test('fixture packet ingest matches sessions for 3-byte path hashes', async () =
   assert.equal(session.receipts[0].path.at(-1), 'AF07FC');
 });
 
+test('session reads resolve changing hop prefixes without scanning the directory or visiting excluded observers', async (t) => {
+  const receiver = 'BACA10'.padEnd(64, '0');
+  const excluded = 'DCFE20'.padEnd(64, '0');
+  const hop = 'CAFE01'.padEnd(64, '0');
+  function learn(key, name, longitude) {
+    ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({
+      name, location: { latitude: 1, longitude },
+    })));
+  }
+  learn(receiver, 'Receiver', 1);
+  learn(excluded, 'Excluded', 2);
+  learn('BACA10'.padEnd(64, 'F'), 'Same terminal prefix', 3);
+  const create = await fetch(`${baseUrl}/api/sessions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedObserverKeys: [receiver] }),
+  });
+  assert.equal(create.status, 201);
+  const session = await create.json();
+  const read = async () => (await fetch(`${baseUrl}/api/sessions/${session.id}`)).json();
+  function receive(width) {
+    const packet = buildGroupTextEnvelope({
+      secretHex: process.env.TEST_CHANNEL_SECRET, sender: 'Fixture', message: session.code,
+      messageHash: '1111222233334444', timestamp: 1760000050, path: [hop.slice(0, width)],
+    });
+    for (const key of [receiver, excluded]) {
+      ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from(JSON.stringify(packet)));
+    }
+  }
+  receive(2);
+  assert.equal((await read()).receipts[0].pathDistance, null);
+  learn(hop, 'Hop', 4);
+  for (const width of [2, 4, 6]) {
+    receive(width);
+    const result = await read();
+    assert.equal(result.receipts.length, 1);
+    assert.equal(result.healthPercent, 100);
+    const [segment] = result.receipts[0].pathDistanceSegments;
+    assert.equal(segment.fromLabel, 'Hop');
+    assert.equal(segment.toLabel, 'Receiver', 'terminal wins even if its prefix collides');
+    learn(hop.slice(0, width).padEnd(64, 'F'), 'Collision', 5);
+    assert.equal((await read()).receipts[0].pathDistance, null, 'new collision invalidates the old match');
+  }
+
+  // Count directory work during a real GET instead of asserting wall time on CI.
+  const values = Map.prototype.values;
+  const get = Map.prototype.get;
+  let scans = 0;
+  let excludedLookups = 0;
+  t.mock.method(Map.prototype, 'values', function () {
+    if (this.has(receiver) && this.has(hop)) scans++;
+    return values.call(this);
+  });
+  t.mock.method(Map.prototype, 'get', function (key) {
+    if (key === excluded && this.has(hop)) excludedLookups++;
+    return get.call(this, key);
+  });
+  const final = await read();
+  t.mock.restoreAll();
+  assert.equal(final.receipts[0].count, 4);
+  assert.deepEqual({ scans, excludedLookups }, { scans: 0, excludedLookups: 0 });
+});
+
 test('packet path distance is estimated from located observer hops', async () => {
   const pathObservers = [
     {

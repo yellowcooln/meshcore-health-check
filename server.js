@@ -772,6 +772,9 @@ const appHtmlTemplate = fs.readFileSync(path.join(APP_DIR, 'public/index.html'),
 const landingHtmlTemplate = fs.readFileSync(path.join(APP_DIR, 'public/landing.html'), 'utf8');
 const shareHtmlTemplate = fs.readFileSync(path.join(APP_DIR, 'public/share.html'), 'utf8');
 const observerState = new Map();
+// Index all known keys, not just visible or located observers. A null entry
+// means multiple keys share the prefix. Records are updated in place.
+const observerByHop = new Map();
 const observerActivityHistory = parseObserverActivityJson(OBSERVER_ACTIVITY_FILE_PATH);
 const sessions = new Map();
 const messageToSession = new Map();
@@ -1265,6 +1268,11 @@ function ensureObserverRecord(observerKey) {
   if (!observer) {
     observer = createObserverRecord(normalizedKey);
     observerState.set(normalizedKey, observer);
+    for (const length of [2, 4, 6]) {
+      if (normalizedKey.length < length) break;
+      const prefix = normalizedKey.slice(0, length);
+      observerByHop.set(prefix, observerByHop.has(prefix) ? null : observer);
+    }
   }
   const profile = observerProfiles.get(normalizedKey) || null;
   if (!observer.name && profile?.name) {
@@ -2125,9 +2133,7 @@ function observerForPathHop(hop, terminalObserverKey = '') {
   if (terminalKey && terminalKey.startsWith(normalizedHop)) {
     return observerState.get(terminalKey) || null;
   }
-  const matches = [...observerState.values()]
-    .filter((observer) => observer?.key?.startsWith(normalizedHop));
-  return matches.length === 1 ? matches[0] : null;
+  return observerByHop.get(normalizedHop) ?? null;
 }
 
 function distanceKmBetween(left, right) {
@@ -2273,7 +2279,10 @@ function receiptObserverSpanDistanceEstimate(report, reports) {
 }
 
 function serializeSession(session, request = null) {
-  const allReports = [...session.receipts.values()]
+  const expected = dedupe((session.expectedObserverKeys || []).map(normalizeKey));
+  const allowed = session.allowlistEnabled && expected.length ? new Set(expected) : null;
+  const reports = [...session.receipts.values()]
+    .filter((report) => !allowed || allowed.has(normalizeKey(report.observerKey)))
     .sort((left, right) => left.firstSeenAt - right.firstSeenAt)
     .map((report) => {
       const observer = observerState.get(report.observerKey);
@@ -2303,10 +2312,6 @@ function serializeSession(session, request = null) {
       };
     });
 
-  const expected = dedupe((session.expectedObserverKeys || []).map(normalizeKey));
-  const reports = session.allowlistEnabled && expected.length > 0
-    ? allReports.filter((report) => expected.includes(normalizeKey(report.observerKey)))
-    : allReports;
   for (const report of reports) {
     if (report.pathDistance != null && Number.isFinite(Number(report.pathDistance))) {
       report.displayDistance = report.pathDistance;
@@ -3308,6 +3313,7 @@ export function resetTestState() {
   rateLimitBuckets.clear();
   turnstileAuthTokens.clear();
   observerState.clear();
+  observerByHop.clear();
   observerActivityHistory.clear();
   for (const [key, entry] of baselineObserverActivityHistory.entries()) {
     observerActivityHistory.set(key, {
