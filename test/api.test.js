@@ -2,6 +2,8 @@ import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -382,6 +384,48 @@ test('session reads resolve changing hop prefixes without scanning the directory
   t.mock.restoreAll();
   assert.equal(final.receipts[0].count, 4);
   assert.deepEqual({ scans, excludedLookups }, { scans: 0, excludedLookups: 0 });
+});
+
+test('a burst of receipts produces bounded snapshots and delivers the final state', { timeout: 6000 }, async () => {
+  const key = 'B43C'.padEnd(64, '0');
+  const status = (name) => ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({ name })));
+  status('Initial');
+  const created = await (await fetch(`${baseUrl}/api/sessions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedObserverKeys: [key] }),
+  })).json();
+  const packet = buildGroupTextEnvelope({
+    secretHex: process.env.TEST_CHANNEL_SECRET, sender: 'Burst', message: created.code,
+    messageHash: 'BAD0C0DE12121212', timestamp: 1760000050,
+  });
+  const socket = new WebSocket(baseUrl.replace('http:', 'ws:'));
+  const frames = [];
+  socket.on('message', (bytes) => frames.push(JSON.parse(bytes)));
+  try {
+    await once(socket, 'message', { signal: AbortSignal.timeout(2000) });
+    frames.length = 0; // Skip this client's initial snapshot.
+    const final = new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('missing final snapshot')), 3500);
+      socket.on('message', () => {
+        const last = frames.at(-1).data.observerDirectory.find((observer) => observer.key === key);
+        if (last?.name === 'Final') {
+          clearTimeout(deadline);
+          resolve();
+        }
+      });
+    });
+    for (let i = 0; i < 8; i++) {
+      ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from(JSON.stringify(packet)));
+    }
+    status('Final');
+    await final;
+    assert.ok(frames.length <= 2, `expected at most a leading and trailing snapshot, got ${frames.length}`);
+    assert.ok(frames.every((frame) => frame.type === 'snapshot' && !JSON.stringify(frame).includes(created.id)));
+    const session = await (await fetch(`${baseUrl}/api/sessions/${created.id}`)).json();
+    assert.equal(session.receipts[0].count, 8);
+  } finally {
+    socket.terminate();
+  }
 });
 
 test('packet path distance is estimated from located observer hops', async () => {

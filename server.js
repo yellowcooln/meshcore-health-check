@@ -2847,7 +2847,7 @@ function handlePacketMessage(topic, observerKey, payloadBuffer) {
     ) || metadataChanged;
   }
   if (metadataChanged) {
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   }
 
   const path = Array.isArray(packet.path)
@@ -2965,7 +2965,7 @@ function handlePacketMessage(topic, observerKey, payloadBuffer) {
       `[session] receipt ${session.code} from ${shortKey(packetInfo.observerKey)} (${messageHash || 'no-hash'})`,
     );
     scheduleResultsWrite();
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   }
 }
 
@@ -3132,7 +3132,7 @@ app.post(
     sessions.set(session.id, session);
     logger.info(`[session] created ${session.code}`);
     scheduleResultsWrite();
-    broadcastSnapshot(true);
+    broadcastSnapshot();
     response.status(201).json(serializeSession(session, request));
   },
 );
@@ -3191,15 +3191,24 @@ const wss = new WebSocketServer({ noServer: true });
 
 let mqttClient = null;
 let mqttConnected = false;
-let lastSnapshotSentAt = 0;
+let nextSnapshotAt = 0;
+let snapshotTimer = null;
 let pruneInterval = null;
 
-function broadcastSnapshot(force = false) {
-  const now = Date.now();
-  if (!force && now - lastSnapshotSentAt < 1000) {
+// Receipts are recorded synchronously. Only coalesce the public notification,
+// and build it at send time so the last update in a burst is never lost.
+function broadcastSnapshot() {
+  if (!wss.clients.size || snapshotTimer) return;
+  const now = performance.now();
+  if (now < nextSnapshotAt) {
+    snapshotTimer = setTimeout(() => {
+      snapshotTimer = null;
+      broadcastSnapshot();
+    }, Math.ceil(nextSnapshotAt - now));
+    snapshotTimer.unref();
     return;
   }
-  lastSnapshotSentAt = now;
+  nextSnapshotAt = now + 1000;
   const payload = JSON.stringify({
     type: 'snapshot',
     data: snapshotPayload(),
@@ -3256,23 +3265,23 @@ function startMqtt() {
         logger.info(`[mqtt] subscribed ${topic}`);
       });
     }
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   });
 
   mqttClient.on('reconnect', () => {
     mqttConnected = false;
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   });
 
   mqttClient.on('close', () => {
     mqttConnected = false;
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   });
 
   mqttClient.on('error', (error) => {
     mqttConnected = false;
     logger.warn(`[mqtt] ${error.message}`);
-    broadcastSnapshot(true);
+    broadcastSnapshot();
   });
 
   mqttClient.on('message', ingestMqttMessage);
@@ -3283,12 +3292,8 @@ function startRuntime() {
     return;
   }
   pruneInterval = setInterval(() => {
-    const changed = pruneState();
-    if (changed) {
-      broadcastSnapshot(true);
-    } else {
-      broadcastSnapshot(false);
-    }
+    pruneState();
+    broadcastSnapshot();
   }, 10000);
   startMqtt();
 
@@ -3325,7 +3330,9 @@ export function resetTestState() {
   if (!DISABLE_RESULTS_FILE_WRITES) {
     writeResultsFile();
   }
-  lastSnapshotSentAt = 0;
+  clearTimeout(snapshotTimer);
+  snapshotTimer = null;
+  nextSnapshotAt = 0;
 }
 
 export { flushScheduledWrites };
@@ -3343,7 +3350,7 @@ export function ingestMqttMessage(topic, payload) {
   }
   if (streamType === 'status' || streamType === 'internal') {
     if (handleObserverMetadata(topic, observerKey, payload)) {
-      broadcastSnapshot(true);
+      broadcastSnapshot();
     }
   }
 }
