@@ -115,6 +115,8 @@ const state = {
   socketRetryTimer: 0,
   sessionRetargetTimer: 0,
   refreshInFlight: false,
+  sessionRefreshInFlight: false,
+  sessionRefreshPending: false,
   observerAllowlistSignature: '',
   nearbyRequest: 0,
   nearbyCancel: null,
@@ -2278,32 +2280,57 @@ function applySnapshot(snapshot) {
 }
 
 async function refreshTrackedSessions() {
-  const ids = dedupe([
-    ...state.trackedSessionIds,
-    state.sharedSessionId,
-  ]);
-  if (ids.length === 0) {
+  // A snapshot may arrive during a timer refresh (or vice versa). Remember
+  // only that we need the latest state, never a queue of stale requests.
+  if (state.sessionRefreshInFlight) {
+    state.sessionRefreshPending = true;
     return;
   }
+  state.sessionRefreshInFlight = true;
+  try {
+    do {
+      state.sessionRefreshPending = false;
+      await refreshSessionBatch();
+    } while (state.sessionRefreshPending);
+  } finally {
+    state.sessionRefreshInFlight = false;
+  }
+}
 
-  const results = await Promise.all(ids.map(async (sessionId) => {
-    const response = await apiFetch(`/api/sessions/${sessionId}`);
+async function refreshSessionBatch() {
+  const ids = isSharedRoute() ? [state.sharedSessionId] : dedupe(state.trackedSessionIds);
+  if (!ids.length || state.sharedSessionMissing) return;
+
+  // Wait for every request even if a sibling fails. Exhausted codes can
+  // still receive more reports; only expired results are final.
+  const results = await Promise.allSettled(ids.map(async (sessionId) => {
+    const cached = state.sessions.get(sessionId);
+    if (cached?.status === 'expired') {
+      if (cached.resultExpiresAt && state.snapshot.serverTime >= cached.resultExpiresAt) {
+        return { sessionId, missing: true };
+      }
+      return null;
+    }
+    const response = await apiFetch(`/api/sessions/${sessionId}`, {
+      signal: AbortSignal.timeout?.(15000),
+    });
     if (response.status === 404) {
       return { sessionId, missing: true };
     }
     if (response.status === 403) {
       return { sessionId, turnstileRequired: true };
     }
-    if (!response.ok) {
-      return { sessionId, failed: true };
-    }
+    if (!response.ok) return null;
     return {
       sessionId,
       session: await response.json(),
     };
   }));
 
-  for (const result of results) {
+  let changed = false;
+  for (const outcome of results) {
+    if (outcome.status !== 'fulfilled' || !outcome.value) continue;
+    const result = outcome.value;
     if (result.turnstileRequired) {
       redirectToLanding();
       return;
@@ -2311,19 +2338,17 @@ async function refreshTrackedSessions() {
     if (result.missing) {
       if (result.sessionId === state.sharedSessionId) {
         state.sharedSessionMissing = true;
-        state.sessions.delete(result.sessionId);
       }
       removeTrackedSession(result.sessionId);
+      changed = true;
       continue;
     }
-    if (result.failed || !result.session) {
-      continue;
-    }
-    if (result.sessionId === state.sharedSessionId) {
-      state.sharedSessionMissing = false;
-    }
+    if (!result.session || result.session.id !== result.sessionId) continue;
+    if (result.sessionId !== state.sharedSessionId && !state.trackedSessionIds.includes(result.sessionId)) continue;
     state.sessions.set(result.session.id, result.session);
+    changed = true;
   }
+  if (changed) render();
 }
 
 async function refreshFromServer() {
@@ -2340,7 +2365,6 @@ async function refreshFromServer() {
     }
     applySnapshot(snapshot);
     await refreshTrackedSessions();
-    render();
   } finally {
     state.refreshInFlight = false;
   }
@@ -2370,9 +2394,7 @@ function connectSocket() {
       const message = JSON.parse(event.data);
       if (message.type === 'snapshot') {
         applySnapshot(message.data);
-        refreshTrackedSessions().then(() => {
-      render();
-        });
+        void refreshTrackedSessions();
       }
     } catch {
       // ignore malformed frames
@@ -2391,9 +2413,11 @@ async function bootstrap() {
   if (!state.snapshot) {
     return;
   }
-  if (isSharedRoute()) {
-    render();
-  } else if (!currentSession() || (sessionCanRetarget(currentSession()) && selectionDiffersFromSession(currentSession()))) {
+  const current = currentSession();
+  // A failed GET leaves the tab's current ID tracked for the next refresh.
+  // Only a confirmed 404 removes it and allows a replacement on startup.
+  const needsCode = !current && !state.trackedSessionIds.includes(state.currentSessionId);
+  if (!isSharedRoute() && (needsCode || (sessionCanRetarget(current) && selectionDiffersFromSession(current)))) {
     await createSession();
   } else {
     render();
@@ -2496,9 +2520,9 @@ window.addEventListener('keydown', (event) => {
 });
 
 bootstrap();
-window.setInterval(() => {
-  refreshFromServer();
-}, 5000);
+window.setInterval(() => refreshFromServer().catch(() => {
+  // Keep the last good display and retry on the next tick.
+}), 5000);
 
 window.addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault();

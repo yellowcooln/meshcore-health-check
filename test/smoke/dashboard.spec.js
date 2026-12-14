@@ -738,6 +738,129 @@ function mapSession(expectedObservers) {
   };
 }
 
+test('socket bursts and polling share a single session refresh and retain the last update', async ({ page }) => {
+  const snapshot = { ...mapBootstrap([]), serverTime: Date.now() };
+  const active = { ...mapSession([]), status: 'exhausted', useCount: 1, expectedCount: 8 };
+  const expired = { ...active, id: 'history', code: 'MHC-OLD123', status: 'expired' };
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session', 'history']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+    const interval = window.setInterval.bind(window);
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms !== 5000) return interval(fn, ms, ...args);
+      window.poll = fn;
+      return 1;
+    };
+    // Count fetch starts before the browser's connection pool can hide overlap.
+    const original = window.fetch.bind(window);
+    window.started = [];
+    window.fetch = (url, options) => {
+      if (typeof url === 'string' && url.startsWith('/api/sessions/')) window.started.push(url.split('/').pop());
+      return original(url, options);
+    };
+  });
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions/history', (route) => route.fulfill({ json: expired }));
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let requests = 0;
+  await page.route('**/api/sessions/map-session', async (route) => {
+    const n = ++requests;
+    if (n === 2) await pending;
+    if (n === 4) return route.abort('failed');
+    await route.fulfill({ json: { ...active, observedCount: n === 3 ? 4 : n } });
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket && window.poll);
+  await expect(page.locator('#session-history')).toContainText(expired.code);
+  const burst = (count) => page.evaluate(({ count, snapshot }) => {
+    for (let i = 0; i < count; i++) {
+      window.socket.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'snapshot', data: snapshot }),
+      }));
+    }
+  }, { count, snapshot });
+  try {
+    await burst(8);
+    await page.evaluate(() => window.poll());
+    await expect.poll(() => page.evaluate(() => window.started.length)).toBeGreaterThan(2);
+    expect(await page.evaluate(() => window.started)).toEqual(['map-session', 'history', 'map-session']);
+  } finally {
+    release();
+  }
+  await expect(page.locator('#observed-count')).toHaveText('4 / 8');
+  expect(requests).toBe(3);
+  const failure = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/map-session'));
+  await burst(1);
+  await failure;
+  await burst(1);
+  await expect(page.locator('#observed-count')).toHaveText('5 / 8');
+  await expect(page.locator('#session-history')).toContainText(expired.code);
+  snapshot.serverTime = expired.resultExpiresAt + 1;
+  await burst(1);
+  await expect(page.locator('#session-history')).not.toContainText(expired.code);
+  expect(await page.evaluate(() => window.started.filter((id) => id === 'history'))).toHaveLength(1);
+});
+
+test('an interrupted history restore retries the original session instead of creating a replacement', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  const snapshot = mapBootstrap([]);
+  let reads = 0;
+  let creates = 0;
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions', (route) => {
+    creates++;
+    return route.fulfill({ status: 503, json: { error: 'unexpected creation' } });
+  });
+  await page.route('**/api/sessions/map-session', (route) => {
+    reads++;
+    return reads === 1 ? route.abort('failed') : route.fulfill({ json: mapSession([]) });
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket);
+  expect(creates).toBe(0);
+  await page.evaluate((data) => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ type: 'snapshot', data }),
+  })), snapshot);
+  await expect(page.locator('#session-code')).toHaveText('MHC-MAP123');
+});
+
+test('a shared expired result loads once, skips tab history and disappears at retention', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['private-history']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  const result = { ...mapSession([]), status: 'expired' };
+  const snapshot = { ...mapBootstrap([]), serverTime: result.expiresAt + 1 };
+  const paths = [];
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions/*', (route) => {
+    paths.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: result });
+  });
+  await page.goto('/share/map-session');
+  await expect(page.locator('#session-code')).toHaveText(result.code);
+  await page.waitForFunction(() => window.socket);
+  for (const serverTime of [result.resultExpiresAt - 1, result.resultExpiresAt]) {
+    await page.evaluate((data) => window.socket.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ type: 'snapshot', data }),
+    })), { ...snapshot, serverTime });
+  }
+  await expect(page.locator('#mqtt-pill')).toHaveText('Shared link expired');
+  expect(paths).toEqual(['/api/sessions/map-session']);
+});
+
 async function openMockMapSession(
   page,
   observerDirectory,
