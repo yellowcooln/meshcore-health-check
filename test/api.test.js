@@ -119,6 +119,33 @@ after(async () => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
+test('rank once per activity revision and recheck retention even while idle', async (t) => {
+  const a = 'C1'.repeat(32);
+  const b = 'C2'.repeat(32);
+  const clock = t.mock.method(Date, 'now', () => Date.UTC(2026, 4, 9, 23, 59));
+  const note = key => ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from('{}'));
+  note(a);
+  note(b);
+  const entries = Map.prototype.entries;
+  let scans = 0;
+  t.mock.method(Map.prototype, 'entries', function () {
+    if (this.get(a)?.days && this.has(b)) scans++;
+    return entries.call(this);
+  });
+  const read = async () => (await fetch(`${baseUrl}/api/bootstrap`)).json();
+  const initial = await read();
+  await read();
+  assert.equal(initial.topObserverKeys[0], a);
+  assert.ok(scans <= 1, `scanned activity ${scans} times`);
+  note(b);
+  assert.equal((await read()).topObserverKeys[0], b);
+  clock.mock.mockImplementation(() => Date.UTC(2026, 4, 10, 0, 1));
+  await read();
+  assert.equal(scans, 3, 'activity change and UTC day rollover refresh the cache');
+  clock.mock.mockImplementation(() => Date.UTC(2026, 4, 10, 5));
+  assert.deepEqual((await read()).defaultObserverKeys, []);
+});
+
 test('GET /api/bootstrap returns site and channel configuration', async () => {
   const response = await fetch(`${baseUrl}/api/bootstrap`);
   assert.equal(response.status, 200);

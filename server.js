@@ -1716,56 +1716,79 @@ function observerDisplayLabelForKey(observerKey) {
   return String(observer?.name || profile?.name || shortKey(observerKey));
 }
 
-function topObserverKeys(now = Date.now(), matches = observerKeyInDefaultScope) {
-  const dayKeys = new Set(recentUtcDayKeys(OBSERVER_TOP_WINDOW_DAYS, now));
-  const ranked = [];
+// The activity map replaces entry.days on each observation. Keep totals for
+// unchanged entries, sort once per revision and apply retention at read time.
+let rankingDay;
+let ranking;
+let totals = new WeakMap();
 
+function rankedActivity(now) {
+  const day = utcDayKey(now);
+  if (day !== rankingDay) {
+    rankingDay = day;
+    totals = new WeakMap();
+    ranking = null;
+  }
+  if (ranking) return ranking;
+  const window = recentUtcDayKeys(OBSERVER_TOP_WINDOW_DAYS, now);
+  const ranked = [];
   for (const [key, entry] of observerActivityHistory.entries()) {
-    if (!matches(key)) continue;
-    const lastPacketAt = Math.max(0, Number(entry?.lastPacketAt || 0));
-    if (OBSERVER_RETENTION_MS > 0 && (!lastPacketAt || now - lastPacketAt > OBSERVER_RETENTION_MS)) {
-      continue;
+    let total = totals.get(entry.days);
+    if (total === undefined) {
+      total = window.reduce((sum, date) => sum + (entry.days[date] || 0), 0);
+      totals.set(entry.days, total);
     }
-    let total = 0;
-    for (const dayKey of dayKeys) {
-      total += Math.max(0, Math.floor(Number(entry?.days?.[dayKey] || 0)));
-    }
-    if (total <= 0) {
-      continue;
-    }
-    ranked.push({
-      key,
-      total,
-      lastPacketAt,
-      label: observerDisplayLabelForKey(key),
+    if (total > 0) ranked.push({
+      key, total, lastPacketAt: entry.lastPacketAt, label: observerDisplayLabelForKey(key),
     });
   }
-
-  ranked.sort((left, right) => {
-    if (left.total !== right.total) {
-      return right.total - left.total;
-    }
-    if (left.lastPacketAt !== right.lastPacketAt) {
-      return right.lastPacketAt - left.lastPacketAt;
-    }
-    const byLabel = left.label.localeCompare(right.label);
-    if (byLabel !== 0) {
-      return byLabel;
-    }
-    return left.key.localeCompare(right.key);
-  });
-
-  return ranked.slice(0, OBSERVER_TOP_COUNT).map((entry) => entry.key);
+  ranking = ranked.sort((a, b) => b.total - a.total || b.lastPacketAt - a.lastPacketAt
+    || a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+  return ranking;
 }
 
-function defaultObserverTarget(now = Date.now()) {
+function rankedKeys(now) {
+  return rankedActivity(now)
+    .filter(row => OBSERVER_RETENTION_MS <= 0
+      || (row.lastPacketAt && now - row.lastPacketAt <= OBSERVER_RETENTION_MS))
+    .map(row => row.key);
+}
+
+function directoryRankings(directory, ranked) {
+  const byKey = new Map(directory.map(o => [o.key, o]));
+  const active = directory.filter(o => o.isActive).map(o => o.key).sort();
+  const keys = ranked.filter(key => byKey.has(key));
+  function buckets(field) {
+    const groups = new Map();
+    for (const observer of directory) {
+      if (observer[field]) groups.set(observer[field], []);
+    }
+    for (const key of keys) {
+      const group = groups.get(byKey.get(key)[field]);
+      if (group && group.length < OBSERVER_TOP_COUNT) group.push(key);
+    }
+    const fallback = new Set([...groups].filter(([, values]) => !values.length).map(([name]) => name));
+    for (const key of active) {
+      const name = byKey.get(key)[field];
+      if (fallback.has(name) && groups.get(name).length < OBSERVER_TOP_COUNT) groups.get(name).push(key);
+    }
+    return Object.fromEntries(groups);
+  }
+  return {
+    topObserverKeys: (keys.length ? keys : active).slice(0, OBSERVER_TOP_COUNT),
+    topObserverKeysByGroup: buckets('regionGroup'),
+    topObserverKeysByRegion: buckets('region'),
+  };
+}
+
+function defaultObserverTarget(now = Date.now(), ranked = rankedKeys(now)) {
   if (!geographicDefaultsEnabled && KNOWN_OBSERVERS.length > 0) {
     return {
       keys: KNOWN_OBSERVERS.filter(observerKeyInDefaultScope),
       source: 'configured',
     };
   }
-  const topKeys = topObserverKeys(now);
+  const topKeys = ranked.filter(observerKeyInDefaultScope).slice(0, OBSERVER_TOP_COUNT);
   if (topKeys.length > 0) {
     return {
       keys: topKeys,
@@ -1845,9 +1868,8 @@ function serializeObserverForKey(observerKey) {
   return serializeObserver(observer);
 }
 
-function observerDirectory() {
-  const now = Date.now();
-  const defaultKeys = new Set(defaultObserverTarget().keys);
+function observerDirectory(now, defaultTarget) {
+  const defaultKeys = new Set(defaultTarget.keys);
   return [...observerState.values()]
     .filter((observer) => observerIsRetained(observer, now) && observerKeyInGeographicScope(observer.key))
     .sort((left, right) => {
@@ -2226,9 +2248,11 @@ function serializeSession(session, request = null) {
 }
 
 function snapshotPayload() {
-  const directory = observerDirectory();
+  const now = Date.now();
+  const ranked = rankedKeys(now);
+  const defaultTarget = defaultObserverTarget(now, ranked);
+  const directory = observerDirectory(now, defaultTarget);
   const activeObservers = directory.filter((observer) => observer.isActive);
-  const defaultTarget = defaultObserverTarget();
   const defaultObservers = defaultTarget.keys.map((key) => serializeObserverForKey(key));
   const dashboardBrokerHost = DASH_BROKER_HOST || brokerLabel(MQTT_URL);
   const regionHierarchy = buildRegionHierarchy(directory);
@@ -2283,21 +2307,7 @@ function snapshotPayload() {
       retentionSeconds: Math.round(RESULT_RETENTION_MS / 1000),
     },
     defaultRegions,
-    topObserverKeys: (() => {
-      const keys = new Set(directory.map((o) => o.key));
-      const ranked = topObserverKeys(Date.now(), (key) => keys.has(key));
-      return ranked.length ? ranked : activeObserverKeys().filter((key) => keys.has(key)).slice(0, OBSERVER_TOP_COUNT);
-    })(),
-    topObserverKeysByGroup: Object.fromEntries([...new Set(directory.map((o) => o.regionGroup).filter(Boolean))].map((group) => {
-      const keys = new Set(directory.filter((o) => o.regionGroup === group).map((o) => o.key));
-      const ranked = topObserverKeys(Date.now(), (key) => keys.has(key));
-      return [group, ranked.length ? ranked : activeObserverKeys().filter((key) => keys.has(key)).slice(0, OBSERVER_TOP_COUNT)];
-    })),
-    topObserverKeysByRegion: Object.fromEntries([...new Set(directory.map((o) => o.region).filter(Boolean))].map((region) => {
-      const keys = new Set(directory.filter((o) => o.region === region).map((o) => o.key));
-      const ranked = topObserverKeys(Date.now(), (key) => keys.has(key));
-      return [region, ranked.length ? ranked : activeObserverKeys().filter((key) => keys.has(key)).slice(0, OBSERVER_TOP_COUNT)];
-    })),
+    ...directoryRankings(directory, ranked),
     defaultObserverKeys: defaultTarget.keys,
     defaultObservers,
     defaultObserverSource: defaultTarget.source,
@@ -2360,6 +2370,7 @@ function noteObserverPacketActivity(observerKey, timestamp = Date.now()) {
   };
   entry.lastPacketAt = nextLastPacketAt;
   observerActivityHistory.set(normalizedKey, entry);
+  ranking = null;
   if (changed) {
     persistence.dirty('activity', normalizedKey);
   }
@@ -2390,6 +2401,7 @@ function updateObserverName(observerKey, name, options = {}) {
   const changed = previous !== cleanName || observer.name !== cleanName;
   observerProfiles.set(normalizedKey, { ...profile, name: cleanName });
   observer.name = cleanName;
+  if (changed) ranking = null;
   if (changed) {
     logger.debug(`[observer] name ${normalizedKey} -> ${cleanName}`);
     persistence.dirty('profiles', normalizedKey);
@@ -3136,6 +3148,7 @@ export async function resetTestState() {
   observerState.clear();
   observerByHop.clear();
   observerActivityHistory.clear();
+  ranking = null;
   for (const [key, entry] of baselineObserverActivityHistory.entries()) {
     observerActivityHistory.set(key, {
       days: { ...(entry?.days || {}) },
