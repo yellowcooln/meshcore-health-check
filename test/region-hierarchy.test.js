@@ -97,7 +97,7 @@ test('bootstrap exposes grouped region hierarchy for observer filters', async ()
     const address = server.address();
     baseUrl = `http://127.0.0.1:${address.port}`;
 
-    resetTestState();
+    await resetTestState();
     const locations = [
       { key: observerKeys[0], name: 'Alpha Observer', latitude: 0.5, longitude: 0.5 },
       { key: observerKeys[1], name: 'Beta Observer', latitude: 0.5, longitude: 1.5 },
@@ -150,7 +150,7 @@ test('bootstrap exposes grouped region hierarchy for observer filters', async ()
     assert.equal(fallbackObserver?.region, 'Outside Census places');
     assert.equal(fallbackObserver?.regionGroup, 'North');
   } finally {
-    flushScheduledWrites();
+    await flushScheduledWrites();
     await new Promise((resolve, reject) => {
       server.close((error) => {
         if (error) {
@@ -243,7 +243,7 @@ test('bootstrap falls back to flat region filters when boundaries have no group 
     const address = server.address();
     baseUrl = `http://127.0.0.1:${address.port}`;
 
-    resetTestState();
+    await resetTestState();
     const locations = [
       { key: observerKeys[0], name: 'Alpha Observer', latitude: 0.5, longitude: 0.5 },
       { key: observerKeys[1], name: 'Beta Observer', latitude: 0.5, longitude: 1.5 },
@@ -278,7 +278,7 @@ test('bootstrap falls back to flat region filters when boundaries have no group 
       },
     ]);
   } finally {
-    flushScheduledWrites();
+    await flushScheduledWrites();
     await new Promise((resolve, reject) => {
       server.close((error) => {
         if (error) {

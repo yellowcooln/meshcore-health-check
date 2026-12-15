@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 import { loadMeshcoreScopes, recognizeMeshcoreScope, recordedMeshcoreScopes } from './lib/meshcore-scopes.js';
+import { createPersistence } from './lib/persistence.js';
 import express from 'express';
 import mqtt from 'mqtt';
 import { WebSocketServer } from 'ws';
@@ -21,6 +22,7 @@ import {
   normalizeHex,
   normalizeKey,
   normalizeLogLevel,
+  normalizeMessageHash,
   normalizePathHop,
   shortKey,
   shouldDecodeChannel,
@@ -780,30 +782,12 @@ const sessions = new Map();
 const messageToSession = new Map();
 const rateLimitBuckets = new Map();
 const turnstileAuthTokens = new Map();
-let observerNamesWriteTimer = null;
-let observerActivityWriteTimer = null;
-let resultsWriteTimer = null;
-
-function writeJsonFileAtomic(filePath, payload) {
-  const body = `${JSON.stringify(payload, null, 2)}\n`;
-  const tempPath = `${filePath}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(tempPath, body, 'utf8');
-    fs.renameSync(tempPath, filePath);
-  } catch (error) {
-    if (error?.code === 'EBUSY' || error?.code === 'EXDEV') {
-      fs.writeFileSync(filePath, body, 'utf8');
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // ignore cleanup failure
-      }
-      return;
-    }
-    throw error;
-  }
-}
+const persistence = createPersistence({
+  results: { path: RESULTS_FILE_PATH, records: sessions, disabled: DISABLE_RESULTS_FILE_WRITES },
+  profiles: { path: OBSERVERS_FILE_PATH, records: observerProfiles, disabled: DISABLE_OBSERVER_FILE_WRITES },
+  activity: { path: OBSERVER_ACTIVITY_FILE_PATH, records: observerActivityHistory },
+}, RESULT_RETENTION_MS, (error) => logger.warn(`[storage] save failed, retrying: ${error.message}`));
+const flushScheduledWrites = persistence.flush;
 
 function parseObserverActivityJson(filePath) {
   const resolved = resolveAppPath(filePath);
@@ -877,52 +861,6 @@ function isRetainedSession(session, now = Date.now()) {
   return now < sessionRetentionDeadline(session);
 }
 
-function serializeSessionRecord(session) {
-  return {
-    id: session.id,
-    code: session.code,
-    createdAt: session.createdAt,
-    expiresAt: session.expiresAt,
-    status: session.status,
-    useCount: session.useCount,
-    maxUses: session.maxUses,
-    messageHash: session.messageHash,
-    messageHashes: Array.isArray(session.messageHashes)
-      ? session.messageHashes.map(normalizeMessageHash).filter(Boolean)
-      : [],
-    matchedAt: session.matchedAt,
-    messageBody: session.messageBody,
-    sender: session.sender,
-    channelHash: session.channelHash,
-    channelName: session.channelName,
-    allowlistEnabled: Boolean(session.allowlistEnabled),
-    expectedObserverKeys: Array.isArray(session.expectedObserverKeys)
-      ? session.expectedObserverKeys.map(normalizeKey).filter(Boolean)
-      : [],
-    expectedObserverSource: String(session.expectedObserverSource || ''),
-    receipts: [...(session.receipts?.values() || [])].map((receipt) => ({
-      observerKey: normalizeKey(receipt.observerKey),
-      observerHash: String(receipt.observerHash || '').trim().toUpperCase(),
-      observerLabel: String(receipt.observerLabel || '').trim(),
-      observerName: String(receipt.observerName || '').trim(),
-      firstSeenAt: Number(receipt.firstSeenAt || 0),
-      lastSeenAt: Number(receipt.lastSeenAt || 0),
-      count: Math.max(1, Number(receipt.count || 1)),
-      topic: String(receipt.topic || ''),
-      messageHash: normalizeMessageHash(receipt.messageHash),
-      meshcoreScopes: recordedMeshcoreScopes(receipt.meshcoreScopes),
-      packetType: receipt.packetType,
-      channelName: String(receipt.channelName || ''),
-      rssi: Number.isFinite(Number(receipt.rssi)) ? Number(receipt.rssi) : null,
-      snr: Number.isFinite(Number(receipt.snr)) ? Number(receipt.snr) : null,
-      duration: Number.isFinite(Number(receipt.duration)) ? Number(receipt.duration) : null,
-      path: Array.isArray(receipt.path)
-        ? receipt.path.map(normalizePathHop).filter(Boolean)
-        : [],
-    })).filter((receipt) => receipt.observerKey),
-  };
-}
-
 function restoreSessionRecord(rawSession) {
   if (!rawSession || typeof rawSession !== 'object' || Array.isArray(rawSession)) {
     return null;
@@ -993,120 +931,9 @@ function restoreSessionRecord(rawSession) {
   };
 }
 
-function writeResultsFile() {
-  const payload = {
-    version: 1,
-    sessions: [...sessions.values()]
-      .filter((session) => isRetainedSession(session))
-      .sort((left, right) => left.createdAt - right.createdAt)
-      .map(serializeSessionRecord),
-  };
-  writeJsonFileAtomic(RESULTS_FILE_PATH, payload);
-}
-
-function scheduleResultsWrite() {
-  if (DISABLE_RESULTS_FILE_WRITES) {
-    return;
-  }
-  if (resultsWriteTimer) {
-    return;
-  }
-  resultsWriteTimer = setTimeout(() => {
-    resultsWriteTimer = null;
-    writeResultsFile();
-  }, 250);
-}
-
-function flushScheduledWrites() {
-  if (observerNamesWriteTimer) {
-    clearTimeout(observerNamesWriteTimer);
-    observerNamesWriteTimer = null;
-    writeObserverNamesFile();
-  }
-  if (observerActivityWriteTimer) {
-    clearTimeout(observerActivityWriteTimer);
-    observerActivityWriteTimer = null;
-    writeObserverActivityFile();
-  }
-  if (resultsWriteTimer) {
-    clearTimeout(resultsWriteTimer);
-    resultsWriteTimer = null;
-    writeResultsFile();
-  }
-}
-
-function writeObserverNamesFile() {
-  const payload = {};
-  for (const [key, profile] of [...observerProfiles.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    if (!profile) {
-      continue;
-    }
-    const name = String(profile.name || '').trim();
-    const lat = normalizeCoordinate(profile.lat, 'lat');
-    const lon = normalizeCoordinate(profile.lon, 'lon');
-    payload[key] = {
-      ...(name ? { name } : {}),
-      ...(lat != null ? { lat } : {}),
-      ...(lon != null ? { lon } : {}),
-    };
-  }
-  writeJsonFileAtomic(OBSERVERS_FILE_PATH, payload);
-}
-
-function scheduleObserverNamesWrite() {
-  if (DISABLE_OBSERVER_FILE_WRITES) {
-    return;
-  }
-  if (observerNamesWriteTimer) {
-    return;
-  }
-  observerNamesWriteTimer = setTimeout(() => {
-    observerNamesWriteTimer = null;
-    writeObserverNamesFile();
-  }, 250);
-}
-
-function writeObserverActivityFile() {
-  const observers = {};
-  for (const [key, entry] of [...observerActivityHistory.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    const days = Object.fromEntries(
-      Object.entries(entry?.days || {})
-        .filter(([, count]) => Math.max(0, Math.floor(Number(count) || 0)) > 0)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([dayKey, count]) => [dayKey, Math.max(0, Math.floor(Number(count) || 0))]),
-    );
-    const lastPacketAt = Number(entry?.lastPacketAt || 0);
-    if (Object.keys(days).length === 0 && !(Number.isFinite(lastPacketAt) && lastPacketAt > 0)) {
-      continue;
-    }
-    observers[key] = {
-      ...(Object.keys(days).length > 0 ? { days } : {}),
-      ...(Number.isFinite(lastPacketAt) && lastPacketAt > 0 ? { lastPacketAt } : {}),
-    };
-  }
-  writeJsonFileAtomic(OBSERVER_ACTIVITY_FILE_PATH, {
-    version: 1,
-    observers,
-  });
-}
-
-function scheduleObserverActivityWrite() {
-  if (observerActivityWriteTimer) {
-    return;
-  }
-  observerActivityWriteTimer = setTimeout(() => {
-    observerActivityWriteTimer = null;
-    writeObserverActivityFile();
-  }, 250);
-}
-
-if (!fs.existsSync(OBSERVERS_FILE_PATH)) {
-  writeObserverNamesFile();
-}
-
-if (!fs.existsSync(RESULTS_FILE_PATH) && !DISABLE_RESULTS_FILE_WRITES) {
-  writeResultsFile();
-}
+// Preserve the on-disk format and create missing stores before accepting requests.
+if (!fs.existsSync(OBSERVERS_FILE_PATH)) persistence.dirty('profiles');
+if (!fs.existsSync(RESULTS_FILE_PATH)) persistence.dirty('results');
 
 function createObserverRecord(observerKey) {
   const profile = observerProfiles.get(observerKey) || null;
@@ -1127,15 +954,6 @@ function createObserverRecord(observerKey) {
     lastPacketAt,
     packetCount: 0,
   };
-}
-
-function normalizeMessageHash(value) {
-  const raw = String(value || '').trim().toUpperCase();
-  if (!raw) {
-    return '';
-  }
-  const compact = raw.replace(/[^0-9A-F]/g, '');
-  return compact || raw;
 }
 
 function normalizeCoordinate(value, axis) {
@@ -1331,7 +1149,7 @@ function loadRetainedSessions() {
     }
   }
   if (dropped) {
-    scheduleResultsWrite();
+    persistence.dirty('results');
   }
 }
 
@@ -2543,7 +2361,7 @@ function noteObserverPacketActivity(observerKey, timestamp = Date.now()) {
   entry.lastPacketAt = nextLastPacketAt;
   observerActivityHistory.set(normalizedKey, entry);
   if (changed) {
-    scheduleObserverActivityWrite();
+    persistence.dirty('activity', normalizedKey);
   }
   return changed;
 }
@@ -2574,7 +2392,7 @@ function updateObserverName(observerKey, name, options = {}) {
   observer.name = cleanName;
   if (changed) {
     logger.debug(`[observer] name ${normalizedKey} -> ${cleanName}`);
-    scheduleObserverNamesWrite();
+    persistence.dirty('profiles', normalizedKey);
   }
   return changed;
 }
@@ -2600,7 +2418,7 @@ function updateObserverLocation(observerKey, location) {
   observer.regionGroup = regionInfo.regionGroup;
   if (changed) {
     logger.debug(`[observer] location ${normalizedKey} -> ${lat}, ${lon}`);
-    scheduleObserverNamesWrite();
+    persistence.dirty('profiles', normalizedKey);
   }
   return changed;
 }
@@ -2769,6 +2587,7 @@ function pruneState() {
     if (session.status !== 'expired' && now >= session.expiresAt) {
       session.status = 'expired';
       unlinkSessionHashes(session, false);
+      persistence.dirty('results', session.id);
       changed = true;
     }
   }
@@ -2776,13 +2595,10 @@ function pruneState() {
   for (const [sessionId, session] of [...sessions.entries()]) {
     if (!isRetainedSession(session, now)) {
       sessions.delete(sessionId);
+      persistence.dirty('results', sessionId);
       unlinkSessionHashes(session);
       changed = true;
     }
-  }
-
-  if (changed) {
-    scheduleResultsWrite();
   }
 
   return changed;
@@ -2964,7 +2780,7 @@ function handlePacketMessage(topic, observerKey, payloadBuffer) {
     logger.debug(
       `[session] receipt ${session.code} from ${shortKey(packetInfo.observerKey)} (${messageHash || 'no-hash'})`,
     );
-    scheduleResultsWrite();
+    persistence.dirty('results', session.id);
     broadcastSnapshot();
   }
 }
@@ -3131,7 +2947,7 @@ app.post(
     };
     sessions.set(session.id, session);
     logger.info(`[session] created ${session.code}`);
-    scheduleResultsWrite();
+    persistence.dirty('results', session.id);
     broadcastSnapshot();
     response.status(201).json(serializeSession(session, request));
   },
@@ -3311,8 +3127,8 @@ function startRuntime() {
   });
 }
 
-export function resetTestState() {
-  flushScheduledWrites();
+export async function resetTestState() {
+  await flushScheduledWrites();
   sessions.clear();
   messageToSession.clear();
   rateLimitBuckets.clear();
@@ -3328,7 +3144,8 @@ export function resetTestState() {
   }
   primeObserverDirectory();
   if (!DISABLE_RESULTS_FILE_WRITES) {
-    writeResultsFile();
+    persistence.dirty('results');
+    await flushScheduledWrites();
   }
   clearTimeout(snapshotTimer);
   snapshotTimer = null;
@@ -3366,4 +3183,26 @@ export {
 
 if (IS_MAIN_MODULE && !DISABLE_RUNTIME) {
   startRuntime();
+  let stopping = false;
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(pruneInterval);
+    clearTimeout(snapshotTimer);
+    mqttClient?.off('message', ingestMqttMessage);
+    mqttClient?.end(true);
+    const drained = new Promise(resolve => server.close(resolve));
+    for (const socket of wss.clients) socket.terminate();
+    const deadline = setTimeout(() => server.closeAllConnections(), 3000);
+    await drained;
+    clearTimeout(deadline);
+    try {
+      await persistence.close();
+    } catch (error) {
+      logger.warn(`[storage] final save failed: ${error.message}`);
+      process.exitCode = 1;
+    }
+  }
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

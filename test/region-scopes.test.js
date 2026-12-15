@@ -159,7 +159,7 @@ test('encrypted received scopes remain per-observer and survive changed/disabled
     const before = structuredClone(result.receipts);
     ingest({...envelope, raw:'140100'}); // Truncated transport packet never adds a receipt.
     assert.deepEqual((await get()).receipts, before);
-    api.flushScheduledWrites();
+    await api.flushScheduledWrites();
     for (const setting of ['', file]) {
       fs.writeFileSync(file, 'regions: ["#Fictional-Replacement"]');
       process.env.MESHCORE_REGION_SCOPES_FILE = setting;
@@ -187,7 +187,7 @@ test('encrypted received scopes remain per-observer and survive changed/disabled
       assert.equal(comparisons, beforeExpired, 'expired matched packets perform no scope comparisons');
     } finally { Date.now = realNow; }
   } finally {
-    api.flushScheduledWrites();
+    await api.flushScheduledWrites();
     await new Promise(r => api.server.close(r));
     fs.rmSync(dir, {recursive:true, force:true});
   }

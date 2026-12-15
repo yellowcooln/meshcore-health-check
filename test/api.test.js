@@ -101,12 +101,12 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${address.port}`;
 });
 
-beforeEach(() => {
-  resetTestState();
+beforeEach(async () => {
+  await resetTestState();
 });
 
 after(async () => {
-  flushScheduledWrites();
+  await flushScheduledWrites();
   await new Promise((resolve, reject) => {
     server.close((error) => {
       if (error) {
@@ -216,7 +216,7 @@ test('created sessions are persisted in the results file', async () => {
   assert.equal(createResponse.status, 201);
   const created = await createResponse.json();
 
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await flushScheduledWrites();
 
   const stored = JSON.parse(fs.readFileSync(resultsFile, 'utf8'));
   assert.equal(stored.version, 1);
@@ -703,7 +703,7 @@ test('packet activity is persisted for dynamic observer ranking', async () => {
     `meshcore/BOS/${observerKey}/packets`,
     Buffer.from(JSON.stringify(envelope)),
   );
-  flushScheduledWrites();
+  await flushScheduledWrites();
 
   const stored = JSON.parse(fs.readFileSync(observerActivityFile, 'utf8'));
   const dayKey = new Date().toISOString().slice(0, 10);

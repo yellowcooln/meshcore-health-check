@@ -43,12 +43,12 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${address.port}`;
 });
 
-beforeEach(() => {
-  resetTestState();
+beforeEach(async () => {
+  await resetTestState();
 });
 
 after(async () => {
-  flushScheduledWrites();
+  await flushScheduledWrites();
   await new Promise((resolve, reject) => {
     server.close((error) => {
       if (error) {
