@@ -968,17 +968,41 @@ function currentSession() {
   return state.sessions.get(sessionId) || null;
 }
 
+// Keep stable rows (including focus, scroll anchors and existing DOM children)
+// when only a sibling changes. Keys and signatures never come from HTML.
+const renderedRows = new WeakMap();
+function renderRows(parent, items, keyFor, signatureFor, build) {
+  const prior = renderedRows.get(parent) || new Map();
+  const next = new Map();
+  for (const [index, item] of items.entries()) {
+    const key = keyFor(item);
+    const signature = JSON.stringify(signatureFor(item));
+    let row = prior.get(key);
+    if (!row || row.signature !== signature) {
+      const node = build(item);
+      row?.node.replaceWith(node);
+      row = { signature, node };
+    }
+    next.set(key, row);
+    const current = parent.children[index];
+    if (current !== row.node) parent.insertBefore(row.node, current || null);
+  }
+  while (parent.childElementCount > items.length) parent.lastElementChild.remove();
+  renderedRows.set(parent, next);
+}
+
 function renderExpectedObservers(session) {
-  ui.expectedObservers.innerHTML = '';
   const expected = Array.isArray(session?.expectedObservers)
     ? session.expectedObservers
     : [];
   if (expected.length === 0) {
+    if (ui.expectedObservers.firstElementChild && !renderedRows.has(ui.expectedObservers)) return;
+    renderedRows.delete(ui.expectedObservers);
     ui.expectedObservers.innerHTML =
       '<div class="observer-pill waiting"><span>Waiting for first receipt</span><span class="status">--</span></div>';
     return;
   }
-  for (const observer of expected) {
+  renderRows(ui.expectedObservers, expected, o => o.key, o => o, (observer) => {
     const item = document.createElement('div');
     item.className = `observer-pill ${observer.seen ? 'seen' : 'waiting'}`;
     item.innerHTML = `
@@ -988,8 +1012,8 @@ function renderExpectedObservers(session) {
       </div>
       <span class="status">${observer.seen ? 'Seen' : 'Not Seen'}</span>
     `;
-    ui.expectedObservers.appendChild(item);
-  }
+    return item;
+  });
 }
 
 function renderRegionFilter() {
@@ -1528,6 +1552,10 @@ function ensureObserverMap() {
     attributionControl: true,
   });
   state.map.instance.setView([20, 0], 2);
+  if (window.ResizeObserver) {
+    state.map.resize = new ResizeObserver(() => state.map.instance.invalidateSize());
+    state.map.resize.observe(ui.observerMap);
+  }
   return state.map.instance;
 }
 
@@ -1633,7 +1661,7 @@ function renderObserverMap(session) {
   }
 
   const activeKeys = new Set(locatedObservers.map((observer) => observer.key));
-  for (const [key, marker] of state.map.markers.entries()) {
+  for (const [key, { marker }] of state.map.markers.entries()) {
     if (!activeKeys.has(key)) {
       marker.remove();
       state.map.markers.delete(key);
@@ -1644,14 +1672,14 @@ function renderObserverMap(session) {
   for (const observer of locatedObservers) {
     const latLng = [observer.lat, observer.lon];
     bounds.push(latLng);
-    let marker = state.map.markers.get(observer.key);
-    if (!marker) {
-      marker = window.L.marker(latLng, { icon: markerIcon(observer) }).addTo(mapInstance);
-      state.map.markers.set(observer.key, marker);
-    } else {
-      marker.setLatLng(latLng);
-      marker.setIcon(markerIcon(observer));
-    }
+    const previous = state.map.markers.get(observer.key);
+    const marker = previous?.marker || window.L.marker(latLng, { icon: markerIcon(observer) }).addTo(mapInstance);
+    const prior = previous?.observer;
+    if (prior && (prior.lat !== observer.lat || prior.lon !== observer.lon)) marker.setLatLng(latLng);
+    if (prior && prior.seen !== observer.seen) marker.setIcon(markerIcon(observer));
+    state.map.markers.set(observer.key, { marker, observer });
+    if (prior && prior.seen === observer.seen && prior.label === observer.label
+      && prior.hash === observer.hash && prior.shortKey === observer.shortKey) continue;
     marker.bindPopup(`
       <strong>${escapeHtml(observer.label)}</strong><br>
       ${observer.seen ? 'Seen by this check' : 'Not seen by this check'}<br>
@@ -1669,9 +1697,7 @@ function renderObserverMap(session) {
     if (!state.map.preserveNearbyViewport) mapInstance.setView([20, 0], 2);
     state.map.boundsKey = '__empty__';
   }
-  window.setTimeout(() => {
-    mapInstance.invalidateSize();
-  }, 0);
+  if (!state.map.resize) mapInstance.invalidateSize();
 }
 
 function meshcoreScopeText(scopes) {
@@ -1704,10 +1730,8 @@ function renderMeshcoreScopes(session) {
 function renderReceipts(session) {
   renderMeshcoreScopes(session);
   const receipts = Array.isArray(session?.receipts) ? session.receipts : [];
-  ui.receipts.innerHTML = '';
   ui.receiptsEmpty.classList.toggle('hidden', receipts.length > 0);
-
-  for (const receipt of receipts) {
+  renderRows(ui.receipts, receipts, r => r.observerKey, r => r, (receipt) => {
     const card = document.createElement('article');
     card.className = 'receipt-card';
     card.dataset.observerKey = receipt.observerKey;
@@ -1780,8 +1804,8 @@ function renderReceipts(session) {
       <div class="receipt-path">${pathMarkup}</div>
       ${distanceMarkup}
     `;
-    ui.receipts.appendChild(card);
-  }
+    return card;
+  });
 }
 
 function renderReceiptTimeline(session) {
@@ -1791,7 +1815,7 @@ function renderReceiptTimeline(session) {
         .sort((left, right) => left.firstSeenAt - right.firstSeenAt)
     : [];
 
-  ui.receiptTimeline.innerHTML = '';
+  if (!receipts.length) renderRows(ui.receiptTimeline, []);
   ui.receiptTimelineEmpty.classList.toggle('hidden', receipts.length > 0);
   ui.timelineScale.classList.toggle('hidden', receipts.length === 0);
 
@@ -1812,7 +1836,8 @@ function renderReceiptTimeline(session) {
   ui.timelineStartLabel.textContent = formatTime(firstSeenAt);
   ui.timelineEndLabel.textContent = spread > 0 ? `+${formatElapsed(spread)}` : 'same moment';
 
-  for (const receipt of receipts) {
+  const timelineKey = r => [r.observerLabel, r.firstSeenAt, firstSeenAt, spread];
+  renderRows(ui.receiptTimeline, receipts, r => r.observerKey, timelineKey, (receipt) => {
     const delta = Math.max(0, receipt.firstSeenAt - firstSeenAt);
     const position = spread > 0 ? (delta / spread) * 100 : 0;
     const clampedDotPosition = Math.min(99, Math.max(1, position));
@@ -1828,18 +1853,21 @@ function renderReceiptTimeline(session) {
         <span class="timeline-dot" style="left: ${clampedDotPosition}%;"></span>
       </div>
     `;
-    ui.receiptTimeline.appendChild(row);
-  }
+    return row;
+  });
 }
 
 function renderHistory(sessions) {
-  ui.sessionHistory.innerHTML = '';
   if (sessions.length === 0) {
+    if (ui.sessionHistory.querySelector('.empty-state')) return;
+    renderedRows.delete(ui.sessionHistory);
     ui.sessionHistory.innerHTML =
       '<div class="empty-state compact">No previous checks in this browser session.</div>';
     return;
   }
-  for (const session of sessions) {
+  const historyKey = s => [s.code, s.observedCount, s.expectedCount, resultLabel(s),
+    hasMeasuredResult(s), s.healthPercent, s.createdAt];
+  renderRows(ui.sessionHistory, sessions, s => s.id, historyKey, (session) => {
     const item = document.createElement('article');
     item.className = 'history-item';
     item.dataset.sessionId = session.id;
@@ -1853,8 +1881,8 @@ function renderHistory(sessions) {
         <p>${formatTime(session.createdAt)}</p>
       </div>
     `;
-    ui.sessionHistory.appendChild(item);
-  }
+    return item;
+  });
 }
 
 function drawerStat(label, value) {

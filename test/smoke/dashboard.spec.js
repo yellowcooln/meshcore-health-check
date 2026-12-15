@@ -915,6 +915,40 @@ test('a shared expired result loads once, skips tab history and disappears at re
   expect(paths).toEqual(['/api/sessions/map-session']);
 });
 
+test('a changed receipt leaves unchanged rows, icons and popups in place', async ({ page }) => {
+  const observers = [mapObserver('A1'.repeat(32), 'East', 42, -71, 'East'),
+    mapObserver('F1'.repeat(32), 'West', 43, -72, 'West')];
+  const data = mapBootstrap(observers);
+  const session = { ...mapSession(observers), useCount: 1, observedCount: 2,
+    receipts: observers.map((o, i) => ({ observerKey: o.key, observerName: o.label, observerLabel: o.label,
+      observerShortKey: o.shortKey, count: 1, firstSeenAt: Date.now() + i * 1000, path: [] })) };
+  await page.addInitScript(() => {
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: data }));
+  await page.route('**/api/sessions/map-session', route => route.fulfill({ json: session }));
+  await page.goto('/share/map-session');
+  await expect(page.locator('.receipt-card')).toHaveCount(2);
+  await page.waitForFunction(() => window.socket);
+  await page.evaluate(() => {
+    window.nodes = ['.receipt-card', '.timeline-row', '.observer-pill'].map(sel => document.querySelector(sel));
+    window.updates = [];
+    for (const method of ['setLatLng', 'bindPopup', 'setIcon']) {
+      const fn = L.Marker.prototype[method];
+      L.Marker.prototype[method] = function (...args) { window.updates.push(method); return fn.apply(this, args); };
+    }
+  });
+  session.receipts[1].count++;
+  await page.evaluate(data => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ type: 'snapshot', data }),
+  })), data);
+  await expect(page.locator('.receipt-card').last()).toContainText('Seen 2 times');
+  expect(await page.evaluate(() => window.nodes.map(node => node?.isConnected))).toEqual([true, true, true]);
+  expect(await page.evaluate(() => window.updates)).toEqual([]);
+});
+
 async function openMockMapSession(
   page,
   observerDirectory,
