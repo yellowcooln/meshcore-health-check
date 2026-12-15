@@ -413,6 +413,50 @@ test('session reads resolve changing hop prefixes without scanning the directory
   assert.deepEqual({ scans, excludedLookups }, { scans: 0, excludedLookups: 0 });
 });
 
+test('compact subscribers get a full baseline, ordered deltas and a fresh reconnect', async (t) => {
+  const url = baseUrl.replace('http:', 'ws:') + '/?stream=2';
+  const status = (key, name) => ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({ name })));
+  const a = 'DE'.repeat(32);
+  const b = 'FA'.repeat(32);
+  status(a, 'East');
+  status(b, 'West');
+  const legacy = await (await fetch(`${baseUrl}/api/bootstrap`)).json();
+  const compact = await (await fetch(`${baseUrl}/api/bootstrap`, { headers: { 'X-Mesh-Stream': '2' } })).json();
+  assert.equal(legacy.activeObservers.length, 2);
+  assert.ok(!('activeObservers' in compact));
+  assert.deepEqual(compact.observerDirectory, legacy.observerDirectory);
+  const open = () => {
+    const socket = new WebSocket(url);
+    t.after(() => socket.terminate());
+    return socket;
+  };
+  const next = async (socket) => JSON.parse((await once(socket, 'message', { signal: AbortSignal.timeout(4000) }))[0]);
+  const socket = open();
+  const snapshot = await next(socket);
+  assert.equal(snapshot.type, 'snapshot');
+  assert.ok(!('activeObservers' in snapshot.data));
+  assert.deepEqual(snapshot.data.observerDirectory.map(o => o.key), [a, b]);
+  const frame = next(socket);
+  status(a, 'Zulu');
+  const delta = await frame;
+  assert.equal(delta.type, 'delta');
+  assert.equal(delta.base, snapshot.revision);
+  assert.deepEqual(delta.upsert.map(o => o.key), [a]);
+  assert.deepEqual(delta.order, [b, a]);
+  assert.equal(delta.data.site, undefined);
+  const fresh = await next(open());
+  assert.equal(fresh.type, 'snapshot');
+  assert.deepEqual(fresh.data.observerDirectory.map(o => o.label), ['West', 'Zulu']);
+  const expires = next(socket);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 5 * 3600000);
+  status(a, 'East');
+  const expired = await expires;
+  assert.equal(expired.base, delta.revision);
+  assert.deepEqual(expired.order, [a]);
+  assert.equal(expired.upsert.length, 1);
+});
+
 test('a burst of receipts produces bounded snapshots and delivers the final state', { timeout: 6000 }, async () => {
   const key = 'B43C'.padEnd(64, '0');
   const status = (name) => ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({ name })));

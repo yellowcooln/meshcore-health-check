@@ -2675,7 +2675,7 @@ function handlePacketMessage(topic, observerKey, payloadBuffer) {
     ) || metadataChanged;
   }
   if (metadataChanged) {
-    broadcastSnapshot();
+    broadcastSnapshot(true);
   }
 
   const path = Array.isArray(packet.path)
@@ -2793,7 +2793,7 @@ function handlePacketMessage(topic, observerKey, payloadBuffer) {
       `[session] receipt ${session.code} from ${shortKey(packetInfo.observerKey)} (${messageHash || 'no-hash'})`,
     );
     persistence.dirty('results', session.id);
-    broadcastSnapshot();
+    broadcastSnapshot(true);
   }
 }
 
@@ -2870,7 +2870,13 @@ app.use('/vendor/maplibre-leaflet', express.static(path.join(APP_DIR, 'node_modu
 app.use(express.static(path.join(APP_DIR, 'public'), { index: false }));
 
 app.get('/api/bootstrap', (request, response) => {
-  response.json(serializeBootstrap(request));
+  const data = serializeBootstrap(request);
+  response.vary('X-Mesh-Stream').set('Cache-Control', 'no-store');
+  response.json(request.get('X-Mesh-Stream') === '2' ? compactSnapshot(data) : data);
+});
+
+app.get('/api/access', (request, response) => {
+  response.set('Cache-Control', 'no-store').status(hasTurnstileAccess(request) ? 204 : 403).end();
 });
 
 app.post(
@@ -3019,14 +3025,55 @@ const wss = new WebSocketServer({ noServer: true });
 
 let mqttClient = null;
 let mqttConnected = false;
+// Legacy clients receive unchanged full snapshots. Opt-in subscribers share
+// the same baseline after a broadcast; a new connection always starts fresh.
+const streamBases = new WeakMap();
+let revision = 0;
+let resultsChanged = false;
+
+function compactSnapshot({ activeObservers, defaultObservers, ...data }) {
+  const visible = new Set(data.observerDirectory.map(o => o.key));
+  // Configured defaults may include observers outside the retention window.
+  data.defaultObservers = defaultObservers.filter(o => !visible.has(o.key));
+  return data;
+}
+
+function streamBase(data) {
+  const { observerDirectory, ...fields } = data;
+  return {
+    revision: ++revision,
+    fields: new Map(Object.entries(fields).map(([key, value]) => [key, JSON.stringify(value)])),
+    rows: new Map(observerDirectory.map(o => [o.key, JSON.stringify(o)])),
+    order: observerDirectory.map(o => o.key),
+  };
+}
+
+function streamDelta(previous, next, data) {
+  const changes = { serverTime: data.serverTime };
+  for (const [key, value] of next.fields) {
+    if (previous.fields.get(key) !== value) changes[key] = data[key];
+  }
+  // Order is authoritative for inserts, removals and re-ranking.
+  const reordered = next.order.length !== previous.order.length
+    || next.order.some((key, i) => previous.order[i] !== key);
+  return JSON.stringify({
+    type: 'delta', base: previous.revision, revision: next.revision,
+    data: changes, refresh: resultsChanged,
+    upsert: data.observerDirectory.filter(o => previous.rows.get(o.key) !== next.rows.get(o.key)),
+    order: reordered ? next.order : undefined,
+  });
+}
+
 let nextSnapshotAt = 0;
 let snapshotTimer = null;
 let pruneInterval = null;
 
 // Receipts are recorded synchronously. Only coalesce the public notification,
 // and build it at send time so the last update in a burst is never lost.
-function broadcastSnapshot() {
-  if (!wss.clients.size || snapshotTimer) return;
+function broadcastSnapshot(refresh = false) {
+  if (!wss.clients.size) return;
+  resultsChanged ||= refresh;
+  if (snapshotTimer) return;
   const now = performance.now();
   if (now < nextSnapshotAt) {
     snapshotTimer = setTimeout(() => {
@@ -3037,22 +3084,43 @@ function broadcastSnapshot() {
     return;
   }
   nextSnapshotAt = now + 1000;
-  const payload = JSON.stringify({
-    type: 'snapshot',
-    data: snapshotPayload(),
-  });
+  const data = snapshotPayload();
+  const encoded = new Map();
+  let legacy;
+  let compact;
+  let next;
   for (const client of wss.clients) {
-    if (client.readyState === 1) {
-      client.send(payload);
+    if (client.readyState !== 1) continue;
+    if (client.bufferedAmount > 1024 * 1024) {
+      // Do not enqueue stale updates indefinitely. Reconnect gets a baseline.
+      client.terminate();
+      continue;
     }
+    const previous = streamBases.get(client);
+    if (!previous) {
+      legacy ??= JSON.stringify({ type: 'snapshot', data });
+      client.send(legacy);
+      continue;
+    }
+    compact ??= compactSnapshot(data);
+    next ??= streamBase(compact);
+    if (!encoded.has(previous)) encoded.set(previous, streamDelta(previous, next, compact));
+    client.send(encoded.get(previous));
+    streamBases.set(client, next);
   }
+  resultsChanged = false;
 }
 
-wss.on('connection', (socket) => {
-  socket.send(JSON.stringify({
-    type: 'snapshot',
-    data: snapshotPayload(),
-  }));
+wss.on('connection', (socket, request) => {
+  const snapshot = snapshotPayload();
+  if (new URLSearchParams(request.url.split('?')[1]).get('stream') === '2') {
+    const data = compactSnapshot(snapshot);
+    const initial = streamBase(data);
+    streamBases.set(socket, initial);
+    socket.send(JSON.stringify({ type: 'snapshot', revision: initial.revision, data }));
+  } else {
+    socket.send(JSON.stringify({ type: 'snapshot', data: snapshot }));
+  }
 });
 
 server.on('upgrade', (request, socket, head) => {
@@ -3120,8 +3188,7 @@ function startRuntime() {
     return;
   }
   pruneInterval = setInterval(() => {
-    pruneState();
-    broadcastSnapshot();
+    broadcastSnapshot(pruneState());
   }, 10000);
   startMqtt();
 
@@ -3163,6 +3230,7 @@ export async function resetTestState() {
   clearTimeout(snapshotTimer);
   snapshotTimer = null;
   nextSnapshotAt = 0;
+  resultsChanged = false;
 }
 
 export { flushScheduledWrites };
@@ -3180,7 +3248,7 @@ export function ingestMqttMessage(topic, payload) {
   }
   if (streamType === 'status' || streamType === 'internal') {
     if (handleObserverMetadata(topic, observerKey, payload)) {
-      broadcastSnapshot();
+      broadcastSnapshot(true);
     }
   }
 }

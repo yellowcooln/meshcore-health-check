@@ -738,6 +738,60 @@ function mapSession(expectedObservers) {
   };
 }
 
+test('live deltas skip bootstrap polling, repair a gap and recover a stalled socket', async ({ page }) => {
+  const a = mapObserver('AB'.repeat(32), 'Start', 42, -71, 'East');
+  const b = mapObserver('CD'.repeat(32), 'West', 43, -72, 'West');
+  const data = { ...mapBootstrap([a]), serverTime: Date.now(), defaultObservers: [] };
+  let boot = 0;
+  let reads = 0;
+  await page.route('**/api/bootstrap', (route) => { boot++; return route.fulfill({ json: data }); });
+  await page.route('**/api/sessions/map-session', route => {
+    reads++;
+    return route.fulfill({ json: { ...mapSession([a]), useCount: 1 } });
+  });
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session']));
+    window.WebSocket = class extends EventTarget {
+      constructor(url) { super(); this.url = url; window.socket = this; }
+      close() { this.closed = true; this.dispatchEvent(new Event('close')); }
+    };
+    const interval = window.setInterval.bind(window);
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms !== 5000) return interval(fn, ms, ...args);
+      window.poll = fn;
+      return 1;
+    };
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket && window.poll);
+  const send = frame => page.evaluate(message => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify(message),
+  })), frame);
+  await send({ type: 'snapshot', revision: 1, data });
+  await expect.poll(() => reads).toBe(2);
+  await page.evaluate(() => window.poll());
+  expect(boot).toBe(1);
+  expect(await page.evaluate(() => window.socket.url)).toContain('stream=2');
+  await send({ type: 'delta', base: 1, revision: 2, upsert: [b], order: [b.key, a.key], data: { serverTime: Date.now() } });
+  await expect(page.locator('#observer-allowlist')).toContainText('West');
+  expect(reads).toBe(2);
+  await send({ type: 'delta', base: 2, revision: 3, upsert: [], order: [a.key], data: { serverTime: Date.now() }, refresh: true });
+  await expect(page.locator('#observer-allowlist')).not.toContainText('West');
+  await expect.poll(() => reads).toBe(3);
+  await send({ type: 'delta', base: 12, revision: 13, upsert: [b], data: { serverTime: Date.now() } });
+  await expect.poll(() => boot).toBe(2);
+  await expect(page.locator('#observer-allowlist')).not.toContainText('West');
+  await page.waitForFunction(() => !window.socket.closed);
+  await send({ type: 'snapshot', revision: 1, data });
+  await page.evaluate(() => {
+    const now = Date.now();
+    Date.now = () => now + 30000;
+    return window.poll();
+  });
+  await expect.poll(() => boot).toBe(3);
+});
+
 test('socket bursts and polling share a single session refresh and retain the last update', async ({ page }) => {
   const snapshot = { ...mapBootstrap([]), serverTime: Date.now() };
   const active = { ...mapSession([]), status: 'exhausted', useCount: 1, expectedCount: 8 };

@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 test('privacy stays public while Turnstile protects the dashboard', async ({ page, request }) => {
   const response = await request.get('/app', { maxRedirects: 0 });
   expect(response.status()).toBe(302);
+  expect((await request.get('/api/access')).status()).toBe(403);
   await page.goto('/privacy');
   await expect(page.getByRole('heading', { name: 'Privacy', exact: true })).toBeVisible();
 });

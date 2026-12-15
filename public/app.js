@@ -117,6 +117,9 @@ const state = {
   refreshInFlight: false,
   sessionRefreshInFlight: false,
   sessionRefreshPending: false,
+  retrySessions: false,
+  lastFrame: 0,
+  streamRevision: null,
   observerAllowlistSignature: '',
   nearbyRequest: 0,
   nearbyCancel: null,
@@ -276,10 +279,10 @@ function configuredDefaultObservers() {
   const defaults = Array.isArray(state.snapshot?.defaultObservers)
     ? state.snapshot.defaultObservers.filter((observer) => observer?.key)
     : [];
-  if (defaults.length > 0) {
-    return defaults;
-  }
-  return configuredDefaultObserverKeys().map((key) => fallbackObserverRecord(key));
+  const keys = configuredDefaultObserverKeys();
+  if (!keys.length) return defaults;
+  const records = new Map([...defaults, ...observerDirectory()].map(observer => [observer.key, observer]));
+  return keys.map(key => records.get(key) || fallbackObserverRecord(key));
 }
 
 function observerDisplayLabel(observer) {
@@ -2320,13 +2323,14 @@ async function refreshSessionBatch() {
     if (response.status === 403) {
       return { sessionId, turnstileRequired: true };
     }
-    if (!response.ok) return null;
+    if (!response.ok) throw new Error(`Session refresh failed (${response.status})`);
     return {
       sessionId,
       session: await response.json(),
     };
   }));
 
+  state.retrySessions = results.some(result => result.status === 'rejected');
   let changed = false;
   for (const outcome of results) {
     if (outcome.status !== 'fulfilled' || !outcome.value) continue;
@@ -2357,8 +2361,21 @@ async function refreshFromServer() {
   }
   state.refreshInFlight = true;
   try {
-    const response = await apiFetch('/api/bootstrap');
+    if (state.lastFrame && Date.now() - state.lastFrame < 20000) {
+      if (state.snapshot.turnstile?.enabled && !isSharedRoute()) {
+        const access = await apiFetch('/api/access', { signal: AbortSignal.timeout?.(5000) });
+        if (access.status === 403) redirectToLanding();
+      }
+      if (state.retrySessions) await refreshTrackedSessions();
+      return;
+    }
+    if (state.lastFrame) disconnectStream(state.socket);
+    const response = await apiFetch('/api/bootstrap', {
+      headers: { 'X-Mesh-Stream': '2' }, signal: AbortSignal.timeout?.(15000),
+    });
+    if (!response.ok) throw new Error(`Bootstrap failed (${response.status})`);
     const snapshot = await response.json();
+    if (state.lastFrame) return; // A newer socket baseline won the race.
     if (snapshot.turnstile?.enabled && !snapshot.turnstile.verified && !isSharedRoute()) {
       redirectToLanding();
       return;
@@ -2380,30 +2397,68 @@ function scheduleSocketReconnect() {
   }, 2000);
 }
 
+function disconnectStream(socket) {
+  if (socket !== state.socket) return;
+  state.lastFrame = 0;
+  state.streamRevision = null;
+  state.socket = null;
+  socket.close();
+  scheduleSocketReconnect();
+}
+
+function applyDelta(frame) {
+  if (state.streamRevision == null || frame.base !== state.streamRevision
+    || !Number.isSafeInteger(frame.revision) || frame.revision <= frame.base) {
+    throw new Error('Missing stream baseline');
+  }
+  const current = state.snapshot.observerDirectory;
+  const byKey = new Map(current.map(observer => [observer.key, observer]));
+  for (const observer of frame.upsert) byKey.set(observer.key, observer);
+  const directory = (frame.order ?? current.map(observer => observer.key)).map(key => byKey.get(key));
+  if (directory.some(observer => !observer)) throw new Error('Incomplete directory');
+  const snapshot = { ...state.snapshot, ...frame.data, observerDirectory: directory };
+  if (frame.order || frame.upsert.length || Object.keys(frame.data).some(key => key !== 'serverTime')) {
+    applySnapshot(snapshot);
+  } else {
+    state.snapshot = snapshot;
+  }
+  const expiryDue = [...state.sessions.values()].some(session => session.resultExpiresAt <= snapshot.serverTime);
+  return frame.refresh || expiryDue || state.retrySessions;
+}
+
 function connectSocket() {
   if (state.socket) {
     return;
   }
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${protocol}//${window.location.host}`);
+  const socket = new WebSocket(`${protocol}//${window.location.host}/?stream=2`);
   state.socket = socket;
-
+  const handshake = window.setTimeout(() => {
+    if (socket === state.socket && !state.lastFrame) disconnectStream(socket);
+  }, 20000);
   socket.addEventListener('message', (event) => {
+    if (socket !== state.socket) return;
     try {
       const message = JSON.parse(event.data);
+      let refresh = true;
       if (message.type === 'snapshot') {
         applySnapshot(message.data);
-        void refreshTrackedSessions();
-      }
+      } else if (message.type === 'delta') {
+        refresh = applyDelta(message);
+      } else return;
+      window.clearTimeout(handshake);
+      state.streamRevision = message.revision ?? null;
+      state.lastFrame = Date.now();
+      if (refresh) void refreshTrackedSessions();
     } catch {
-      // ignore malformed frames
+      disconnectStream(socket);
+      void refreshFromServer().catch(() => {});
     }
   });
-
   socket.addEventListener('close', () => {
-    state.socket = null;
-    scheduleSocketReconnect();
+    window.clearTimeout(handshake);
+    if (socket === state.socket) disconnectStream(socket);
   });
 }
 
