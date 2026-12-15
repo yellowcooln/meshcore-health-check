@@ -85,7 +85,10 @@ for other resources and links. No reverse-proxy header changes are required.
 | `RESULTS_FILE` | `data/session-results.json` | Retained session result store for `/share/:sessionId` links. |
 
 Keep these paths under the mounted `data/` directory if data should survive
-container rebuilds.
+container rebuilds. Use distinct writable files and one service per directory.
+The background writer uses compact JSON with the same on-disk schema. Allow
+normal SIGTERM shutdown to finish before moving or backing up the directory.
+No additional environment settings are required.
 
 ## MQTT
 

@@ -1,6 +1,6 @@
 # Changes
 
-## v1.4.4
+## v1.5.0
 
 - fixed session refresh stalls during bursts of observer reports ([#91](https://github.com/yellowcooln/meshcore-health-check/issues/91)).
   The server now groups live updates without dropping receipts. The dashboard
@@ -11,6 +11,18 @@
 - sped up distance estimates on large networks by filtering receipts before
   calculating distances and indexing path prefixes. Ambiguous hops still stay
   unresolved unless the receiving observer identifies the terminal hop
+- moved JSON serialization and file writes to a single background worker.
+  After the first save, the server passes only changed records to the worker.
+  Saves use compact JSON and graceful shutdown drains pending changes
+- replaced repeated full dashboard downloads with ordered observer updates,
+  automatic resynchronization and HTTP fallback. Existing API and WebSocket
+  clients still receive full snapshots unless they opt in
+- reused activity rankings across regions and groups, and stopped rebuilding
+  unchanged map markers, receipt cards, timeline rows and history entries
+- deferred the vector renderer until the keyless dark map is needed. The PWA
+  still caches the renderer and its worker for offline use
+- added an offline benchmark for larger observer directories, retained results,
+  receipt bursts and WebSocket delivery (`npm run benchmark`)
 - updated MapLibre GL JS to 6.21.0 and Playwright to 1.65.2. Refreshed the PWA
   cache for the dashboard and the matching offline map worker
 - no new environment settings or data migration

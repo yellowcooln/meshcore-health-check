@@ -44,6 +44,11 @@
 
 The score retains the targets saved with a used code. Changing observers updates the map and the targets for the next code, without rewriting the old result. See the [user flow](./HOWTO.md#user-flow) and [result explanation](./HOWTO.md#result-meaning).
 
+The dashboard uses incremental WebSocket updates with HTTP fallback. It keeps
+unchanged markers and receipt cards in place as reports arrive. See the
+[performance and recovery notes](./HOWTO.md#performance-and-recovery) for
+upgrade behavior and the offline `npm run benchmark` check.
+
 ## Quick start
 
 ### Run the prebuilt Docker image
