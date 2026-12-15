@@ -1,5 +1,5 @@
 // Asset revision is independent of the release version; bump for shell changes.
-const CACHE_NAME = 'mesh-health-check-pwa-v1.4.4-session-refresh-29';
+const CACHE_NAME = 'mesh-health-check-pwa-v1.5.0-stream-30';
 const CORE_ASSETS = [
   '/',
   '/app',

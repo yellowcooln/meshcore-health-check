@@ -1,4 +1,3 @@
-import './map-renderer.js';
 import { nearestObservers } from './nearest-observers.js';
 import { refineLocation } from './location-refinement.js';
 
@@ -1596,9 +1595,19 @@ function currentTileLayer() {
   });
 }
 
-function installBasemap(mapInstance) {
+async function installBasemap(mapInstance) {
+  const theme = state.uiTheme;
+  state.map.layerTheme = theme;
+  if (theme === 'dark' && !state.snapshot?.map?.cartoBasemapKey) {
+    try {
+      await import('./map-renderer.js');
+    } catch {
+      // A missing optional module must still allow a raster basemap.
+    }
+    if (state.uiTheme !== theme || state.map.instance !== mapInstance) return;
+    if (state.map.layer?.getMaplibreMap) return;
+  }
   if (state.map.layer) mapInstance.removeLayer(state.map.layer);
-  state.map.layerTheme = state.uiTheme;
   let layer;
   const fallback = () => {
     // A late provider error must not replace a newer theme's layer.
@@ -1656,8 +1665,8 @@ function renderObserverMap(session) {
     return;
   }
 
-  if (!state.map.layer || state.map.layerTheme !== state.uiTheme) {
-    installBasemap(mapInstance);
+  if (state.map.layerTheme !== state.uiTheme) {
+    void installBasemap(mapInstance);
   }
 
   const activeKeys = new Set(locatedObservers.map((observer) => observer.key));

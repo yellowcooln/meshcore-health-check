@@ -39,7 +39,8 @@ test('dashboard and shared results serve pinned local module renderer assets', a
   const html = await response.text();
   assert.doesNotMatch(html, /maplibre-gl-csp|leaflet-maplibre-gl.js/);
   const app = await (await fetch(`${baseUrl}/app.js`)).text();
-  assert.match(app, /import ['"]\.\/map-renderer.js['"]/);
+  assert.match(app, /import\(['"]\.\/map-renderer\.js['"]\)/);
+  assert.doesNotMatch(html, /maplibre-gl\.css/);
 });
 
 test('renderer is pinned to the reviewed 6.21.0 release', async () => {

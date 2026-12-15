@@ -1102,6 +1102,36 @@ test('changing the observer selection updates the target and regenerates the unu
   await expect(page.locator('#expected-source')).toContainText('Custom set');
 });
 
+test('light mode defers vector assets and ignores late renderer loads after a theme change', async ({ page }) => {
+  const target = mapObserver(MAP_TEST_KEYS.target, 'Map target', 42, -71, 'Test');
+  await page.addInitScript(() => localStorage.setItem('mesh-health-check-ui-theme', 'light'));
+  const assets = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/vendor/maplibre')) assets.push(url.pathname);
+  });
+  await page.route('https://*.tile.openstreetmap.org/**', route => route.abort());
+  await page.route('https://tiles.openfreemap.org/styles/dark', route => route.fulfill({ json: {
+    version: 8, sources: {}, layers: [{ id: 'bg', type: 'background' }],
+  } }));
+  await openMockMapSession(page, [target], [target], '');
+  await expect(page.locator('#observer-map .leaflet-marker-icon')).toHaveCount(1);
+  expect(assets).toEqual([]);
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await page.route('**/vendor/maplibre/maplibre-gl.mjs', async route => { await wait; await route.continue(); });
+  const toggle = page.locator('#ui-theme-toggle');
+  await toggle.click();
+  await expect.poll(() => assets).toContain('/vendor/maplibre/maplibre-gl.mjs');
+  await toggle.click();
+  release();
+  await page.waitForFunction(() => Boolean(window.L.maplibreGL));
+  await expect(page.locator('#observer-map canvas')).toHaveCount(0);
+  await toggle.click();
+  await expect(page.locator('#observer-map canvas')).toHaveCount(1);
+  expect(assets.filter(x => x.endsWith('/maplibre-gl.mjs'))).toHaveLength(1);
+});
+
 test('coverage map only plots observers targeted by the selected region', async ({ page }) => {
   const target = mapObserver(MAP_TEST_KEYS.target, 'Target Observer', 42.3601, -71.0589, 'BOS');
   const outside = mapObserver(MAP_TEST_KEYS.outside, 'Outside Observer', 48.8566, 2.3522, 'CDG');
