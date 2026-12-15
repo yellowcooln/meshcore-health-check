@@ -7,7 +7,8 @@
   "description": "MeshCore observer health checker for #health-check message propagation",
   "main": "server.js",
   "scripts": {
-    "check": "node --check server.js && node --check public/app.js && node --check public/map-renderer.js && node --check public/nearest-observers.js && node --check public/location-refinement.js && node --check public/sw.js && node --check public/turnstile-landing.js",
+    "benchmark": "node scripts/benchmark.js",
+    "check": "node --check scripts/benchmark.js && node --check lib/persistence.js && node --check lib/persistence-worker.js && node --check server.js && node --check public/app.js && node --check public/map-renderer.js && node --check public/nearest-observers.js && node --check public/location-refinement.js && node --check public/sw.js && node --check public/turnstile-landing.js",
     "test": "node --test test/*.test.js",
     "test:smoke": "playwright test",
     "postinstall": "node scripts/patch-meshcore-decoder.js",
