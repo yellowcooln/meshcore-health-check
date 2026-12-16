@@ -1,4 +1,3 @@
-import './map-renderer.js';
 import { nearestObservers } from './nearest-observers.js';
 import { refineLocation } from './location-refinement.js';
 
@@ -115,6 +114,11 @@ const state = {
   socketRetryTimer: 0,
   sessionRetargetTimer: 0,
   refreshInFlight: false,
+  sessionRefreshInFlight: false,
+  sessionRefreshPending: false,
+  retrySessions: false,
+  lastFrame: 0,
+  streamRevision: null,
   observerAllowlistSignature: '',
   nearbyRequest: 0,
   nearbyCancel: null,
@@ -274,10 +278,10 @@ function configuredDefaultObservers() {
   const defaults = Array.isArray(state.snapshot?.defaultObservers)
     ? state.snapshot.defaultObservers.filter((observer) => observer?.key)
     : [];
-  if (defaults.length > 0) {
-    return defaults;
-  }
-  return configuredDefaultObserverKeys().map((key) => fallbackObserverRecord(key));
+  const keys = configuredDefaultObserverKeys();
+  if (!keys.length) return defaults;
+  const records = new Map([...defaults, ...observerDirectory()].map(observer => [observer.key, observer]));
+  return keys.map(key => records.get(key) || fallbackObserverRecord(key));
 }
 
 function observerDisplayLabel(observer) {
@@ -963,17 +967,41 @@ function currentSession() {
   return state.sessions.get(sessionId) || null;
 }
 
+// Keep stable rows (including focus, scroll anchors and existing DOM children)
+// when only a sibling changes. Keys and signatures never come from HTML.
+const renderedRows = new WeakMap();
+function renderRows(parent, items, keyFor, signatureFor, build) {
+  const prior = renderedRows.get(parent) || new Map();
+  const next = new Map();
+  for (const [index, item] of items.entries()) {
+    const key = keyFor(item);
+    const signature = JSON.stringify(signatureFor(item));
+    let row = prior.get(key);
+    if (!row || row.signature !== signature) {
+      const node = build(item);
+      row?.node.replaceWith(node);
+      row = { signature, node };
+    }
+    next.set(key, row);
+    const current = parent.children[index];
+    if (current !== row.node) parent.insertBefore(row.node, current || null);
+  }
+  while (parent.childElementCount > items.length) parent.lastElementChild.remove();
+  renderedRows.set(parent, next);
+}
+
 function renderExpectedObservers(session) {
-  ui.expectedObservers.innerHTML = '';
   const expected = Array.isArray(session?.expectedObservers)
     ? session.expectedObservers
     : [];
   if (expected.length === 0) {
+    if (ui.expectedObservers.firstElementChild && !renderedRows.has(ui.expectedObservers)) return;
+    renderedRows.delete(ui.expectedObservers);
     ui.expectedObservers.innerHTML =
       '<div class="observer-pill waiting"><span>Waiting for first receipt</span><span class="status">--</span></div>';
     return;
   }
-  for (const observer of expected) {
+  renderRows(ui.expectedObservers, expected, o => o.key, o => o, (observer) => {
     const item = document.createElement('div');
     item.className = `observer-pill ${observer.seen ? 'seen' : 'waiting'}`;
     item.innerHTML = `
@@ -983,8 +1011,8 @@ function renderExpectedObservers(session) {
       </div>
       <span class="status">${observer.seen ? 'Seen' : 'Not Seen'}</span>
     `;
-    ui.expectedObservers.appendChild(item);
-  }
+    return item;
+  });
 }
 
 function renderRegionFilter() {
@@ -1523,6 +1551,10 @@ function ensureObserverMap() {
     attributionControl: true,
   });
   state.map.instance.setView([20, 0], 2);
+  if (window.ResizeObserver) {
+    state.map.resize = new ResizeObserver(() => state.map.instance.invalidateSize());
+    state.map.resize.observe(ui.observerMap);
+  }
   return state.map.instance;
 }
 
@@ -1563,9 +1595,19 @@ function currentTileLayer() {
   });
 }
 
-function installBasemap(mapInstance) {
+async function installBasemap(mapInstance) {
+  const theme = state.uiTheme;
+  state.map.layerTheme = theme;
+  if (theme === 'dark' && !state.snapshot?.map?.cartoBasemapKey) {
+    try {
+      await import('./map-renderer.js');
+    } catch {
+      // A missing optional module must still allow a raster basemap.
+    }
+    if (state.uiTheme !== theme || state.map.instance !== mapInstance) return;
+    if (state.map.layer?.getMaplibreMap) return;
+  }
   if (state.map.layer) mapInstance.removeLayer(state.map.layer);
-  state.map.layerTheme = state.uiTheme;
   let layer;
   const fallback = () => {
     // A late provider error must not replace a newer theme's layer.
@@ -1623,12 +1665,12 @@ function renderObserverMap(session) {
     return;
   }
 
-  if (!state.map.layer || state.map.layerTheme !== state.uiTheme) {
-    installBasemap(mapInstance);
+  if (state.map.layerTheme !== state.uiTheme) {
+    void installBasemap(mapInstance);
   }
 
   const activeKeys = new Set(locatedObservers.map((observer) => observer.key));
-  for (const [key, marker] of state.map.markers.entries()) {
+  for (const [key, { marker }] of state.map.markers.entries()) {
     if (!activeKeys.has(key)) {
       marker.remove();
       state.map.markers.delete(key);
@@ -1639,14 +1681,14 @@ function renderObserverMap(session) {
   for (const observer of locatedObservers) {
     const latLng = [observer.lat, observer.lon];
     bounds.push(latLng);
-    let marker = state.map.markers.get(observer.key);
-    if (!marker) {
-      marker = window.L.marker(latLng, { icon: markerIcon(observer) }).addTo(mapInstance);
-      state.map.markers.set(observer.key, marker);
-    } else {
-      marker.setLatLng(latLng);
-      marker.setIcon(markerIcon(observer));
-    }
+    const previous = state.map.markers.get(observer.key);
+    const marker = previous?.marker || window.L.marker(latLng, { icon: markerIcon(observer) }).addTo(mapInstance);
+    const prior = previous?.observer;
+    if (prior && (prior.lat !== observer.lat || prior.lon !== observer.lon)) marker.setLatLng(latLng);
+    if (prior && prior.seen !== observer.seen) marker.setIcon(markerIcon(observer));
+    state.map.markers.set(observer.key, { marker, observer });
+    if (prior && prior.seen === observer.seen && prior.label === observer.label
+      && prior.hash === observer.hash && prior.shortKey === observer.shortKey) continue;
     marker.bindPopup(`
       <strong>${escapeHtml(observer.label)}</strong><br>
       ${observer.seen ? 'Seen by this check' : 'Not seen by this check'}<br>
@@ -1664,9 +1706,7 @@ function renderObserverMap(session) {
     if (!state.map.preserveNearbyViewport) mapInstance.setView([20, 0], 2);
     state.map.boundsKey = '__empty__';
   }
-  window.setTimeout(() => {
-    mapInstance.invalidateSize();
-  }, 0);
+  if (!state.map.resize) mapInstance.invalidateSize();
 }
 
 function meshcoreScopeText(scopes) {
@@ -1699,10 +1739,8 @@ function renderMeshcoreScopes(session) {
 function renderReceipts(session) {
   renderMeshcoreScopes(session);
   const receipts = Array.isArray(session?.receipts) ? session.receipts : [];
-  ui.receipts.innerHTML = '';
   ui.receiptsEmpty.classList.toggle('hidden', receipts.length > 0);
-
-  for (const receipt of receipts) {
+  renderRows(ui.receipts, receipts, r => r.observerKey, r => r, (receipt) => {
     const card = document.createElement('article');
     card.className = 'receipt-card';
     card.dataset.observerKey = receipt.observerKey;
@@ -1775,8 +1813,8 @@ function renderReceipts(session) {
       <div class="receipt-path">${pathMarkup}</div>
       ${distanceMarkup}
     `;
-    ui.receipts.appendChild(card);
-  }
+    return card;
+  });
 }
 
 function renderReceiptTimeline(session) {
@@ -1786,7 +1824,7 @@ function renderReceiptTimeline(session) {
         .sort((left, right) => left.firstSeenAt - right.firstSeenAt)
     : [];
 
-  ui.receiptTimeline.innerHTML = '';
+  if (!receipts.length) renderRows(ui.receiptTimeline, []);
   ui.receiptTimelineEmpty.classList.toggle('hidden', receipts.length > 0);
   ui.timelineScale.classList.toggle('hidden', receipts.length === 0);
 
@@ -1807,7 +1845,8 @@ function renderReceiptTimeline(session) {
   ui.timelineStartLabel.textContent = formatTime(firstSeenAt);
   ui.timelineEndLabel.textContent = spread > 0 ? `+${formatElapsed(spread)}` : 'same moment';
 
-  for (const receipt of receipts) {
+  const timelineKey = r => [r.observerLabel, r.firstSeenAt, firstSeenAt, spread];
+  renderRows(ui.receiptTimeline, receipts, r => r.observerKey, timelineKey, (receipt) => {
     const delta = Math.max(0, receipt.firstSeenAt - firstSeenAt);
     const position = spread > 0 ? (delta / spread) * 100 : 0;
     const clampedDotPosition = Math.min(99, Math.max(1, position));
@@ -1823,18 +1862,21 @@ function renderReceiptTimeline(session) {
         <span class="timeline-dot" style="left: ${clampedDotPosition}%;"></span>
       </div>
     `;
-    ui.receiptTimeline.appendChild(row);
-  }
+    return row;
+  });
 }
 
 function renderHistory(sessions) {
-  ui.sessionHistory.innerHTML = '';
   if (sessions.length === 0) {
+    if (ui.sessionHistory.querySelector('.empty-state')) return;
+    renderedRows.delete(ui.sessionHistory);
     ui.sessionHistory.innerHTML =
       '<div class="empty-state compact">No previous checks in this browser session.</div>';
     return;
   }
-  for (const session of sessions) {
+  const historyKey = s => [s.code, s.observedCount, s.expectedCount, resultLabel(s),
+    hasMeasuredResult(s), s.healthPercent, s.createdAt];
+  renderRows(ui.sessionHistory, sessions, s => s.id, historyKey, (session) => {
     const item = document.createElement('article');
     item.className = 'history-item';
     item.dataset.sessionId = session.id;
@@ -1848,8 +1890,8 @@ function renderHistory(sessions) {
         <p>${formatTime(session.createdAt)}</p>
       </div>
     `;
-    ui.sessionHistory.appendChild(item);
-  }
+    return item;
+  });
 }
 
 function drawerStat(label, value) {
@@ -2278,32 +2320,58 @@ function applySnapshot(snapshot) {
 }
 
 async function refreshTrackedSessions() {
-  const ids = dedupe([
-    ...state.trackedSessionIds,
-    state.sharedSessionId,
-  ]);
-  if (ids.length === 0) {
+  // A snapshot may arrive during a timer refresh (or vice versa). Remember
+  // only that we need the latest state, never a queue of stale requests.
+  if (state.sessionRefreshInFlight) {
+    state.sessionRefreshPending = true;
     return;
   }
+  state.sessionRefreshInFlight = true;
+  try {
+    do {
+      state.sessionRefreshPending = false;
+      await refreshSessionBatch();
+    } while (state.sessionRefreshPending);
+  } finally {
+    state.sessionRefreshInFlight = false;
+  }
+}
 
-  const results = await Promise.all(ids.map(async (sessionId) => {
-    const response = await apiFetch(`/api/sessions/${sessionId}`);
+async function refreshSessionBatch() {
+  const ids = isSharedRoute() ? [state.sharedSessionId] : dedupe(state.trackedSessionIds);
+  if (!ids.length || state.sharedSessionMissing) return;
+
+  // Wait for every request even if a sibling fails. Exhausted codes can
+  // still receive more reports; only expired results are final.
+  const results = await Promise.allSettled(ids.map(async (sessionId) => {
+    const cached = state.sessions.get(sessionId);
+    if (cached?.status === 'expired') {
+      if (cached.resultExpiresAt && state.snapshot.serverTime >= cached.resultExpiresAt) {
+        return { sessionId, missing: true };
+      }
+      return null;
+    }
+    const response = await apiFetch(`/api/sessions/${sessionId}`, {
+      signal: AbortSignal.timeout?.(15000),
+    });
     if (response.status === 404) {
       return { sessionId, missing: true };
     }
     if (response.status === 403) {
       return { sessionId, turnstileRequired: true };
     }
-    if (!response.ok) {
-      return { sessionId, failed: true };
-    }
+    if (!response.ok) throw new Error(`Session refresh failed (${response.status})`);
     return {
       sessionId,
       session: await response.json(),
     };
   }));
 
-  for (const result of results) {
+  state.retrySessions = results.some(result => result.status === 'rejected');
+  let changed = false;
+  for (const outcome of results) {
+    if (outcome.status !== 'fulfilled' || !outcome.value) continue;
+    const result = outcome.value;
     if (result.turnstileRequired) {
       redirectToLanding();
       return;
@@ -2311,19 +2379,17 @@ async function refreshTrackedSessions() {
     if (result.missing) {
       if (result.sessionId === state.sharedSessionId) {
         state.sharedSessionMissing = true;
-        state.sessions.delete(result.sessionId);
       }
       removeTrackedSession(result.sessionId);
+      changed = true;
       continue;
     }
-    if (result.failed || !result.session) {
-      continue;
-    }
-    if (result.sessionId === state.sharedSessionId) {
-      state.sharedSessionMissing = false;
-    }
+    if (!result.session || result.session.id !== result.sessionId) continue;
+    if (result.sessionId !== state.sharedSessionId && !state.trackedSessionIds.includes(result.sessionId)) continue;
     state.sessions.set(result.session.id, result.session);
+    changed = true;
   }
+  if (changed) render();
 }
 
 async function refreshFromServer() {
@@ -2332,15 +2398,27 @@ async function refreshFromServer() {
   }
   state.refreshInFlight = true;
   try {
-    const response = await apiFetch('/api/bootstrap');
+    if (state.lastFrame && Date.now() - state.lastFrame < 20000) {
+      if (state.snapshot.turnstile?.enabled && !isSharedRoute()) {
+        const access = await apiFetch('/api/access', { signal: AbortSignal.timeout?.(5000) });
+        if (access.status === 403) redirectToLanding();
+      }
+      if (state.retrySessions) await refreshTrackedSessions();
+      return;
+    }
+    if (state.lastFrame) disconnectStream(state.socket);
+    const response = await apiFetch('/api/bootstrap', {
+      headers: { 'X-Mesh-Stream': '2' }, signal: AbortSignal.timeout?.(15000),
+    });
+    if (!response.ok) throw new Error(`Bootstrap failed (${response.status})`);
     const snapshot = await response.json();
+    if (state.lastFrame) return; // A newer socket baseline won the race.
     if (snapshot.turnstile?.enabled && !snapshot.turnstile.verified && !isSharedRoute()) {
       redirectToLanding();
       return;
     }
     applySnapshot(snapshot);
     await refreshTrackedSessions();
-    render();
   } finally {
     state.refreshInFlight = false;
   }
@@ -2356,32 +2434,68 @@ function scheduleSocketReconnect() {
   }, 2000);
 }
 
+function disconnectStream(socket) {
+  if (socket !== state.socket) return;
+  state.lastFrame = 0;
+  state.streamRevision = null;
+  state.socket = null;
+  socket.close();
+  scheduleSocketReconnect();
+}
+
+function applyDelta(frame) {
+  if (state.streamRevision == null || frame.base !== state.streamRevision
+    || !Number.isSafeInteger(frame.revision) || frame.revision <= frame.base) {
+    throw new Error('Missing stream baseline');
+  }
+  const current = state.snapshot.observerDirectory;
+  const byKey = new Map(current.map(observer => [observer.key, observer]));
+  for (const observer of frame.upsert) byKey.set(observer.key, observer);
+  const directory = (frame.order ?? current.map(observer => observer.key)).map(key => byKey.get(key));
+  if (directory.some(observer => !observer)) throw new Error('Incomplete directory');
+  const snapshot = { ...state.snapshot, ...frame.data, observerDirectory: directory };
+  if (frame.order || frame.upsert.length || Object.keys(frame.data).some(key => key !== 'serverTime')) {
+    applySnapshot(snapshot);
+  } else {
+    state.snapshot = snapshot;
+  }
+  const expiryDue = [...state.sessions.values()].some(session => session.resultExpiresAt <= snapshot.serverTime);
+  return frame.refresh || expiryDue || state.retrySessions;
+}
+
 function connectSocket() {
   if (state.socket) {
     return;
   }
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${protocol}//${window.location.host}`);
+  const socket = new WebSocket(`${protocol}//${window.location.host}/?stream=2`);
   state.socket = socket;
-
+  const handshake = window.setTimeout(() => {
+    if (socket === state.socket && !state.lastFrame) disconnectStream(socket);
+  }, 20000);
   socket.addEventListener('message', (event) => {
+    if (socket !== state.socket) return;
     try {
       const message = JSON.parse(event.data);
+      let refresh = true;
       if (message.type === 'snapshot') {
         applySnapshot(message.data);
-        refreshTrackedSessions().then(() => {
-      render();
-        });
-      }
+      } else if (message.type === 'delta') {
+        refresh = applyDelta(message);
+      } else return;
+      window.clearTimeout(handshake);
+      state.streamRevision = message.revision ?? null;
+      state.lastFrame = Date.now();
+      if (refresh) void refreshTrackedSessions();
     } catch {
-      // ignore malformed frames
+      disconnectStream(socket);
+      void refreshFromServer().catch(() => {});
     }
   });
-
   socket.addEventListener('close', () => {
-    state.socket = null;
-    scheduleSocketReconnect();
+    window.clearTimeout(handshake);
+    if (socket === state.socket) disconnectStream(socket);
   });
 }
 
@@ -2391,9 +2505,11 @@ async function bootstrap() {
   if (!state.snapshot) {
     return;
   }
-  if (isSharedRoute()) {
-    render();
-  } else if (!currentSession() || (sessionCanRetarget(currentSession()) && selectionDiffersFromSession(currentSession()))) {
+  const current = currentSession();
+  // A failed GET leaves the tab's current ID tracked for the next refresh.
+  // Only a confirmed 404 removes it and allows a replacement on startup.
+  const needsCode = !current && !state.trackedSessionIds.includes(state.currentSessionId);
+  if (!isSharedRoute() && (needsCode || (sessionCanRetarget(current) && selectionDiffersFromSession(current)))) {
     await createSession();
   } else {
     render();
@@ -2496,9 +2612,9 @@ window.addEventListener('keydown', (event) => {
 });
 
 bootstrap();
-window.setInterval(() => {
-  refreshFromServer();
-}, 5000);
+window.setInterval(() => refreshFromServer().catch(() => {
+  // Keep the last good display and retry on the next tick.
+}), 5000);
 
 window.addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault();

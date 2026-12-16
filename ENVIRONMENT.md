@@ -62,7 +62,7 @@ configuration, channel matching, observer selection and scoring are unaffected.
 | `NEARBY_DEFAULT_RADIUS` | `100` | Initial/reload nearby radius in `DISTANCE_UNIT`. Allowed values: 5, 10, 15, 20, 25, 50, 75, 100, 150, 200. Other values fail startup with an explicit error. Snapshot updates preserve the visitor's choice. |
 
 No map key is required: dark mode defaults to OpenFreeMap, with MapLibre GL JS
-6.20.0 and its Leaflet bridge 0.1.4 served locally, including the ESM renderer
+6.22.0 and its Leaflet bridge 0.1.4 served locally, including the ESM renderer
 and self-contained same-origin module worker. WebGL2 is required for vector
 rendering. Browsers contact only `tiles.openfreemap.org` for the dark style, tiles,
 sprites and fonts. OpenStreetMap raster tiles are the fallback if WebGL or the
@@ -85,7 +85,10 @@ for other resources and links. No reverse-proxy header changes are required.
 | `RESULTS_FILE` | `data/session-results.json` | Retained session result store for `/share/:sessionId` links. |
 
 Keep these paths under the mounted `data/` directory if data should survive
-container rebuilds.
+container rebuilds. Use distinct writable files and one service per directory.
+The background writer uses compact JSON with the same on-disk schema. Allow
+normal SIGTERM shutdown to finish before moving or backing up the directory.
+No additional environment settings are required.
 
 ## MQTT
 

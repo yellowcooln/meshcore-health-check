@@ -11,7 +11,15 @@ function supported() {
 }
 
 try {
-  const maplibregl = await import('/vendor/maplibre/maplibre-gl.mjs');
+  const css = document.createElement('link');
+  css.rel = 'stylesheet';
+  css.href = '/vendor/maplibre/maplibre-gl.css';
+  const loaded = new Promise((resolve, reject) => {
+    css.onload = resolve;
+    css.onerror = reject;
+  });
+  document.head.appendChild(css);
+  const [maplibregl] = await Promise.all([import('/vendor/maplibre/maplibre-gl.mjs'), loaded]);
   window.maplibregl = { ...maplibregl, supported };
   await import('/vendor/maplibre-leaflet/leaflet-maplibre-gl.js');
 } catch {

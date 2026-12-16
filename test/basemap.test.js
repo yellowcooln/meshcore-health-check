@@ -22,7 +22,7 @@ test('dashboard and shared results serve pinned local module renderer assets', a
   for (const asset of [
     '/map-renderer.js',
     '/vendor/maplibre/maplibre-gl.mjs',
-    '/vendor/maplibre/maplibre-gl-worker.mjs?v=6.20.0',
+    '/vendor/maplibre/maplibre-gl-worker.mjs?v=6.22.0',
     '/vendor/maplibre/maplibre-gl.css',
     '/vendor/maplibre-leaflet/leaflet-maplibre-gl.js',
   ]) {
@@ -39,11 +39,12 @@ test('dashboard and shared results serve pinned local module renderer assets', a
   const html = await response.text();
   assert.doesNotMatch(html, /maplibre-gl-csp|leaflet-maplibre-gl.js/);
   const app = await (await fetch(`${baseUrl}/app.js`)).text();
-  assert.match(app, /import ['"]\.\/map-renderer.js['"]/);
+  assert.match(app, /import\(['"]\.\/map-renderer\.js['"]\)/);
+  assert.doesNotMatch(html, /maplibre-gl\.css/);
 });
 
-test('renderer is pinned to the reviewed 6.20.0 release', async () => {
+test('renderer is pinned to the reviewed 6.22.0 release', async () => {
   const { readFile } = await import('node:fs/promises');
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url)));
-  assert.equal(manifest.dependencies['maplibre-gl'], '6.20.0');
+  assert.equal(manifest.dependencies['maplibre-gl'], '6.22.0');
 });

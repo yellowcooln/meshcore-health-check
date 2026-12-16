@@ -678,7 +678,7 @@ function mapBootstrap(observerDirectory, cartoBasemapKey = 'test-carto-key') {
       eyebrow: 'MeshCore Observer Coverage',
       headline: 'Check your mesh reach.',
       description: 'Generate a test code, send it to the configured channel, and watch observer coverage build in real time.',
-      version: '1.4.3',
+      version: '1.5.0',
       repoUrl: 'https://github.com/yellowcooln/meshcore-health-check',
       changesUrl: 'https://github.com/yellowcooln/meshcore-health-check/blob/main/CHANGES.md',
     },
@@ -737,6 +737,217 @@ function mapSession(expectedObservers) {
     receipts: [],
   };
 }
+
+test('live deltas skip bootstrap polling, repair a gap and recover a stalled socket', async ({ page }) => {
+  const a = mapObserver('AB'.repeat(32), 'Start', 42, -71, 'East');
+  const b = mapObserver('CD'.repeat(32), 'West', 43, -72, 'West');
+  const data = { ...mapBootstrap([a]), serverTime: Date.now(), defaultObservers: [] };
+  let boot = 0;
+  let reads = 0;
+  await page.route('**/api/bootstrap', (route) => { boot++; return route.fulfill({ json: data }); });
+  await page.route('**/api/sessions/map-session', route => {
+    reads++;
+    return route.fulfill({ json: { ...mapSession([a]), useCount: 1 } });
+  });
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session']));
+    window.WebSocket = class extends EventTarget {
+      constructor(url) { super(); this.url = url; window.socket = this; }
+      close() { this.closed = true; this.dispatchEvent(new Event('close')); }
+    };
+    const interval = window.setInterval.bind(window);
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms !== 5000) return interval(fn, ms, ...args);
+      window.poll = fn;
+      return 1;
+    };
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket && window.poll);
+  const send = frame => page.evaluate(message => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify(message),
+  })), frame);
+  await send({ type: 'snapshot', revision: 1, data });
+  await expect.poll(() => reads).toBe(2);
+  await page.evaluate(() => window.poll());
+  expect(boot).toBe(1);
+  expect(await page.evaluate(() => window.socket.url)).toContain('stream=2');
+  await send({ type: 'delta', base: 1, revision: 2, upsert: [b], order: [b.key, a.key], data: { serverTime: Date.now() } });
+  await expect(page.locator('#observer-allowlist')).toContainText('West');
+  expect(reads).toBe(2);
+  await send({ type: 'delta', base: 2, revision: 3, upsert: [], order: [a.key], data: { serverTime: Date.now() }, refresh: true });
+  await expect(page.locator('#observer-allowlist')).not.toContainText('West');
+  await expect.poll(() => reads).toBe(3);
+  await send({ type: 'delta', base: 12, revision: 13, upsert: [b], data: { serverTime: Date.now() } });
+  await expect.poll(() => boot).toBe(2);
+  await expect(page.locator('#observer-allowlist')).not.toContainText('West');
+  await page.waitForFunction(() => !window.socket.closed);
+  await send({ type: 'snapshot', revision: 1, data });
+  await page.evaluate(() => {
+    const now = Date.now();
+    Date.now = () => now + 30000;
+    return window.poll();
+  });
+  await expect.poll(() => boot).toBe(3);
+});
+
+test('socket bursts and polling share a single session refresh and retain the last update', async ({ page }) => {
+  const snapshot = { ...mapBootstrap([]), serverTime: Date.now() };
+  const active = { ...mapSession([]), status: 'exhausted', useCount: 1, expectedCount: 8 };
+  const expired = { ...active, id: 'history', code: 'MHC-OLD123', status: 'expired' };
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session', 'history']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+    const interval = window.setInterval.bind(window);
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms !== 5000) return interval(fn, ms, ...args);
+      window.poll = fn;
+      return 1;
+    };
+    // Count fetch starts before the browser's connection pool can hide overlap.
+    const original = window.fetch.bind(window);
+    window.started = [];
+    window.fetch = (url, options) => {
+      if (typeof url === 'string' && url.startsWith('/api/sessions/')) window.started.push(url.split('/').pop());
+      return original(url, options);
+    };
+  });
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions/history', (route) => route.fulfill({ json: expired }));
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let requests = 0;
+  await page.route('**/api/sessions/map-session', async (route) => {
+    const n = ++requests;
+    if (n === 2) await pending;
+    if (n === 4) return route.abort('failed');
+    await route.fulfill({ json: { ...active, observedCount: n === 3 ? 4 : n } });
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket && window.poll);
+  await expect(page.locator('#session-history')).toContainText(expired.code);
+  const burst = (count) => page.evaluate(({ count, snapshot }) => {
+    for (let i = 0; i < count; i++) {
+      window.socket.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'snapshot', data: snapshot }),
+      }));
+    }
+  }, { count, snapshot });
+  try {
+    await burst(8);
+    await page.evaluate(() => window.poll());
+    await expect.poll(() => page.evaluate(() => window.started.length)).toBeGreaterThan(2);
+    expect(await page.evaluate(() => window.started)).toEqual(['map-session', 'history', 'map-session']);
+  } finally {
+    release();
+  }
+  await expect(page.locator('#observed-count')).toHaveText('4 / 8');
+  expect(requests).toBe(3);
+  const failure = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/map-session'));
+  await burst(1);
+  await failure;
+  await burst(1);
+  await expect(page.locator('#observed-count')).toHaveText('5 / 8');
+  await expect(page.locator('#session-history')).toContainText(expired.code);
+  snapshot.serverTime = expired.resultExpiresAt + 1;
+  await burst(1);
+  await expect(page.locator('#session-history')).not.toContainText(expired.code);
+  expect(await page.evaluate(() => window.started.filter((id) => id === 'history'))).toHaveLength(1);
+});
+
+test('an interrupted history restore retries the original session instead of creating a replacement', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-id', 'map-session');
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['map-session']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  const snapshot = mapBootstrap([]);
+  let reads = 0;
+  let creates = 0;
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions', (route) => {
+    creates++;
+    return route.fulfill({ status: 503, json: { error: 'unexpected creation' } });
+  });
+  await page.route('**/api/sessions/map-session', (route) => {
+    reads++;
+    return reads === 1 ? route.abort('failed') : route.fulfill({ json: mapSession([]) });
+  });
+  await page.goto('/app');
+  await page.waitForFunction(() => window.socket);
+  expect(creates).toBe(0);
+  await page.evaluate((data) => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ type: 'snapshot', data }),
+  })), snapshot);
+  await expect(page.locator('#session-code')).toHaveText('MHC-MAP123');
+});
+
+test('a shared expired result loads once, skips tab history and disappears at retention', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('mesh-health-check-session-history', JSON.stringify(['private-history']));
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  const result = { ...mapSession([]), status: 'expired' };
+  const snapshot = { ...mapBootstrap([]), serverTime: result.expiresAt + 1 };
+  const paths = [];
+  await page.route('**/api/bootstrap', (route) => route.fulfill({ json: snapshot }));
+  await page.route('**/api/sessions/*', (route) => {
+    paths.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: result });
+  });
+  await page.goto('/share/map-session');
+  await expect(page.locator('#session-code')).toHaveText(result.code);
+  await page.waitForFunction(() => window.socket);
+  for (const serverTime of [result.resultExpiresAt - 1, result.resultExpiresAt]) {
+    await page.evaluate((data) => window.socket.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ type: 'snapshot', data }),
+    })), { ...snapshot, serverTime });
+  }
+  await expect(page.locator('#mqtt-pill')).toHaveText('Shared link expired');
+  expect(paths).toEqual(['/api/sessions/map-session']);
+});
+
+test('a changed receipt leaves unchanged rows, icons and popups in place', async ({ page }) => {
+  const observers = [mapObserver('A1'.repeat(32), 'East', 42, -71, 'East'),
+    mapObserver('F1'.repeat(32), 'West', 43, -72, 'West')];
+  const data = mapBootstrap(observers);
+  const session = { ...mapSession(observers), useCount: 1, observedCount: 2,
+    receipts: observers.map((o, i) => ({ observerKey: o.key, observerName: o.label, observerLabel: o.label,
+      observerShortKey: o.shortKey, count: 1, firstSeenAt: Date.now() + i * 1000, path: [] })) };
+  await page.addInitScript(() => {
+    window.WebSocket = class extends EventTarget {
+      constructor() { super(); window.socket = this; }
+    };
+  });
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: data }));
+  await page.route('**/api/sessions/map-session', route => route.fulfill({ json: session }));
+  await page.goto('/share/map-session');
+  await expect(page.locator('.receipt-card')).toHaveCount(2);
+  await page.waitForFunction(() => window.socket);
+  await page.evaluate(() => {
+    window.nodes = ['.receipt-card', '.timeline-row', '.observer-pill'].map(sel => document.querySelector(sel));
+    window.updates = [];
+    for (const method of ['setLatLng', 'bindPopup', 'setIcon']) {
+      const fn = L.Marker.prototype[method];
+      L.Marker.prototype[method] = function (...args) { window.updates.push(method); return fn.apply(this, args); };
+    }
+  });
+  session.receipts[1].count++;
+  await page.evaluate(data => window.socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ type: 'snapshot', data }),
+  })), data);
+  await expect(page.locator('.receipt-card').last()).toContainText('Seen 2 times');
+  expect(await page.evaluate(() => window.nodes.map(node => node?.isConnected))).toEqual([true, true, true]);
+  expect(await page.evaluate(() => window.updates)).toEqual([]);
+});
 
 async function openMockMapSession(
   page,
@@ -891,6 +1102,36 @@ test('changing the observer selection updates the target and regenerates the unu
   await expect(page.locator('#expected-source')).toContainText('Custom set');
 });
 
+test('light mode defers vector assets and ignores late renderer loads after a theme change', async ({ page }) => {
+  const target = mapObserver(MAP_TEST_KEYS.target, 'Map target', 42, -71, 'Test');
+  await page.addInitScript(() => localStorage.setItem('mesh-health-check-ui-theme', 'light'));
+  const assets = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/vendor/maplibre')) assets.push(url.pathname);
+  });
+  await page.route('https://*.tile.openstreetmap.org/**', route => route.abort());
+  await page.route('https://tiles.openfreemap.org/styles/dark', route => route.fulfill({ json: {
+    version: 8, sources: {}, layers: [{ id: 'bg', type: 'background' }],
+  } }));
+  await openMockMapSession(page, [target], [target], '');
+  await expect(page.locator('#observer-map .leaflet-marker-icon')).toHaveCount(1);
+  expect(assets).toEqual([]);
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await page.route('**/vendor/maplibre/maplibre-gl.mjs', async route => { await wait; await route.continue(); });
+  const toggle = page.locator('#ui-theme-toggle');
+  await toggle.click();
+  await expect.poll(() => assets).toContain('/vendor/maplibre/maplibre-gl.mjs');
+  await toggle.click();
+  release();
+  await page.waitForFunction(() => Boolean(window.L.maplibreGL));
+  await expect(page.locator('#observer-map canvas')).toHaveCount(0);
+  await toggle.click();
+  await expect(page.locator('#observer-map canvas')).toHaveCount(1);
+  expect(assets.filter(x => x.endsWith('/maplibre-gl.mjs'))).toHaveLength(1);
+});
+
 test('coverage map only plots observers targeted by the selected region', async ({ page }) => {
   const target = mapObserver(MAP_TEST_KEYS.target, 'Target Observer', 42.3601, -71.0589, 'BOS');
   const outside = mapObserver(MAP_TEST_KEYS.outside, 'Outside Observer', 48.8566, 2.3522, 'CDG');
@@ -975,7 +1216,7 @@ test('keyless dark map renders with real MapLibre and releases canvases on theme
   expect(workers.length).toBeGreaterThan(0);
   expect(workers.every((url) => {
     const worker = new URL(url);
-    return worker.pathname === '/vendor/maplibre/maplibre-gl-worker.mjs' && worker.search === '?v=6.20.0';
+    return worker.pathname === '/vendor/maplibre/maplibre-gl-worker.mjs' && worker.search === '?v=6.22.0';
   })).toBe(true);
   await expect(page.locator('.leaflet-control-attribution')).toContainText('OpenFreeMap');
   await expect(page.locator('.leaflet-control-attribution')).toContainText('OpenMapTiles');

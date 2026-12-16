@@ -1,5 +1,37 @@
 # Changes
 
+## v1.5.0
+
+- fixed session refresh stalls during bursts of observer reports ([#91](https://github.com/yellowcooln/meshcore-health-check/issues/91)).
+  The server now groups live updates without dropping receipts. The dashboard
+  waits for outstanding requests and refreshes once more if newer results arrive
+- stopped repeatedly fetching expired checks. History and shared results remain
+  available until their retention deadline, and a failed restore no longer
+  causes the dashboard to generate a replacement code
+- sped up distance estimates on large networks by filtering receipts before
+  calculating distances and indexing path prefixes. Ambiguous hops still stay
+  unresolved unless the receiving observer identifies the terminal hop
+- moved JSON serialization and file writes to a single background worker.
+  After the first save, the server passes only changed records to the worker.
+  Saves use compact JSON and graceful shutdown drains pending changes
+- replaced repeated full dashboard downloads with ordered observer updates,
+  automatic resynchronization and HTTP fallback. Existing API and WebSocket
+  clients still receive full snapshots unless they opt in
+- reused activity rankings across regions and groups, and stopped rebuilding
+  unchanged map markers, receipt cards, timeline rows and history entries
+- deferred the vector renderer until the keyless dark map is needed. The PWA
+  still caches the renderer and its worker for offline use
+- added an offline benchmark for larger observer directories, retained results,
+  receipt bursts and WebSocket delivery (`npm run benchmark`)
+- updated MQTT.js to 5.18.0 for safer handling of invalid broker responses,
+  oversized fields and rejected QoS 1 messages
+- updated ws to 8.23.3 to fix WebSocket handshake and compression handling
+  and address two denial-of-service vulnerabilities
+- updated MapLibre GL JS to 6.22.0 and refreshed the PWA cache so installed
+  dashboards can load the matching map worker offline
+- updated the Playwright browser test suite to 1.66.0
+- no new environment settings or data migration
+
 ## v1.4.3
 
 - updated MapLibre GL JS to 6.20.0 for map rendering, attribution sanitization

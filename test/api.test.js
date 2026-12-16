@@ -2,6 +2,8 @@ import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -99,12 +101,12 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${address.port}`;
 });
 
-beforeEach(() => {
-  resetTestState();
+beforeEach(async () => {
+  await resetTestState();
 });
 
 after(async () => {
-  flushScheduledWrites();
+  await flushScheduledWrites();
   await new Promise((resolve, reject) => {
     server.close((error) => {
       if (error) {
@@ -117,13 +119,40 @@ after(async () => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
+test('rank once per activity revision and recheck retention even while idle', async (t) => {
+  const a = 'C1'.repeat(32);
+  const b = 'C2'.repeat(32);
+  const clock = t.mock.method(Date, 'now', () => Date.UTC(2026, 4, 9, 23, 59));
+  const note = key => ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from('{}'));
+  note(a);
+  note(b);
+  const entries = Map.prototype.entries;
+  let scans = 0;
+  t.mock.method(Map.prototype, 'entries', function () {
+    if (this.get(a)?.days && this.has(b)) scans++;
+    return entries.call(this);
+  });
+  const read = async () => (await fetch(`${baseUrl}/api/bootstrap`)).json();
+  const initial = await read();
+  await read();
+  assert.equal(initial.topObserverKeys[0], a);
+  assert.ok(scans <= 1, `scanned activity ${scans} times`);
+  note(b);
+  assert.equal((await read()).topObserverKeys[0], b);
+  clock.mock.mockImplementation(() => Date.UTC(2026, 4, 10, 0, 1));
+  await read();
+  assert.equal(scans, 3, 'activity change and UTC day rollover refresh the cache');
+  clock.mock.mockImplementation(() => Date.UTC(2026, 4, 10, 5));
+  assert.deepEqual((await read()).defaultObserverKeys, []);
+});
+
 test('GET /api/bootstrap returns site and channel configuration', async () => {
   const response = await fetch(`${baseUrl}/api/bootstrap`);
   assert.equal(response.status, 200);
 
   const payload = await response.json();
   assert.equal(payload.site.title, 'MeshCore Observer Coverage');
-  assert.equal(payload.site.version, '1.4.3');
+  assert.equal(payload.site.version, '1.5.0');
   assert.equal(payload.site.coreScopeUrl, 'https://analyzer.example.test');
   assert.equal(payload.site.externalLinkUrl, '');
   assert.equal(payload.testChannel.name, 'health-check');
@@ -214,7 +243,7 @@ test('created sessions are persisted in the results file', async () => {
   assert.equal(createResponse.status, 201);
   const created = await createResponse.json();
 
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await flushScheduledWrites();
 
   const stored = JSON.parse(fs.readFileSync(resultsFile, 'utf8'));
   assert.equal(stored.version, 1);
@@ -320,6 +349,154 @@ test('fixture packet ingest matches sessions for 3-byte path hashes', async () =
   assert.equal(session.repeaterCount, 3);
   assert.deepEqual(session.receipts[0].path.slice(0, 3), ['3FA002', '860CCA', 'E0EED9']);
   assert.equal(session.receipts[0].path.at(-1), 'AF07FC');
+});
+
+test('session reads resolve changing hop prefixes without scanning the directory or visiting excluded observers', async (t) => {
+  const receiver = 'BACA10'.padEnd(64, '0');
+  const excluded = 'DCFE20'.padEnd(64, '0');
+  const hop = 'CAFE01'.padEnd(64, '0');
+  function learn(key, name, longitude) {
+    ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({
+      name, location: { latitude: 1, longitude },
+    })));
+  }
+  learn(receiver, 'Receiver', 1);
+  learn(excluded, 'Excluded', 2);
+  learn('BACA10'.padEnd(64, 'F'), 'Same terminal prefix', 3);
+  const create = await fetch(`${baseUrl}/api/sessions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedObserverKeys: [receiver] }),
+  });
+  assert.equal(create.status, 201);
+  const session = await create.json();
+  const read = async () => (await fetch(`${baseUrl}/api/sessions/${session.id}`)).json();
+  function receive(width) {
+    const packet = buildGroupTextEnvelope({
+      secretHex: process.env.TEST_CHANNEL_SECRET, sender: 'Fixture', message: session.code,
+      messageHash: '1111222233334444', timestamp: 1760000050, path: [hop.slice(0, width)],
+    });
+    for (const key of [receiver, excluded]) {
+      ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from(JSON.stringify(packet)));
+    }
+  }
+  receive(2);
+  assert.equal((await read()).receipts[0].pathDistance, null);
+  learn(hop, 'Hop', 4);
+  for (const width of [2, 4, 6]) {
+    receive(width);
+    const result = await read();
+    assert.equal(result.receipts.length, 1);
+    assert.equal(result.healthPercent, 100);
+    const [segment] = result.receipts[0].pathDistanceSegments;
+    assert.equal(segment.fromLabel, 'Hop');
+    assert.equal(segment.toLabel, 'Receiver', 'terminal wins even if its prefix collides');
+    learn(hop.slice(0, width).padEnd(64, 'F'), 'Collision', 5);
+    assert.equal((await read()).receipts[0].pathDistance, null, 'new collision invalidates the old match');
+  }
+
+  // Count directory work during a real GET instead of asserting wall time on CI.
+  const values = Map.prototype.values;
+  const get = Map.prototype.get;
+  let scans = 0;
+  let excludedLookups = 0;
+  t.mock.method(Map.prototype, 'values', function () {
+    if (this.has(receiver) && this.has(hop)) scans++;
+    return values.call(this);
+  });
+  t.mock.method(Map.prototype, 'get', function (key) {
+    if (key === excluded && this.has(hop)) excludedLookups++;
+    return get.call(this, key);
+  });
+  const final = await read();
+  t.mock.restoreAll();
+  assert.equal(final.receipts[0].count, 4);
+  assert.deepEqual({ scans, excludedLookups }, { scans: 0, excludedLookups: 0 });
+});
+
+test('compact subscribers get a full baseline, ordered deltas and a fresh reconnect', async (t) => {
+  const url = baseUrl.replace('http:', 'ws:') + '/?stream=2';
+  const status = (key, name) => ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({ name })));
+  const a = 'DE'.repeat(32);
+  const b = 'FA'.repeat(32);
+  status(a, 'East');
+  status(b, 'West');
+  const legacy = await (await fetch(`${baseUrl}/api/bootstrap`)).json();
+  const compact = await (await fetch(`${baseUrl}/api/bootstrap`, { headers: { 'X-Mesh-Stream': '2' } })).json();
+  assert.equal(legacy.activeObservers.length, 2);
+  assert.ok(!('activeObservers' in compact));
+  assert.deepEqual(compact.observerDirectory, legacy.observerDirectory);
+  const open = () => {
+    const socket = new WebSocket(url);
+    t.after(() => socket.terminate());
+    return socket;
+  };
+  const next = async (socket) => JSON.parse((await once(socket, 'message', { signal: AbortSignal.timeout(4000) }))[0]);
+  const socket = open();
+  const snapshot = await next(socket);
+  assert.equal(snapshot.type, 'snapshot');
+  assert.ok(!('activeObservers' in snapshot.data));
+  assert.deepEqual(snapshot.data.observerDirectory.map(o => o.key), [a, b]);
+  const frame = next(socket);
+  status(a, 'Zulu');
+  const delta = await frame;
+  assert.equal(delta.type, 'delta');
+  assert.equal(delta.base, snapshot.revision);
+  assert.deepEqual(delta.upsert.map(o => o.key), [a]);
+  assert.deepEqual(delta.order, [b, a]);
+  assert.equal(delta.data.site, undefined);
+  const fresh = await next(open());
+  assert.equal(fresh.type, 'snapshot');
+  assert.deepEqual(fresh.data.observerDirectory.map(o => o.label), ['West', 'Zulu']);
+  const expires = next(socket);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 5 * 3600000);
+  status(a, 'East');
+  const expired = await expires;
+  assert.equal(expired.base, delta.revision);
+  assert.deepEqual(expired.order, [a]);
+  assert.equal(expired.upsert.length, 1);
+});
+
+test('a burst of receipts produces bounded snapshots and delivers the final state', { timeout: 6000 }, async () => {
+  const key = 'B43C'.padEnd(64, '0');
+  const status = (name) => ingestMqttMessage(`meshcore/LAB/${key}/status`, Buffer.from(JSON.stringify({ name })));
+  status('Initial');
+  const created = await (await fetch(`${baseUrl}/api/sessions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedObserverKeys: [key] }),
+  })).json();
+  const packet = buildGroupTextEnvelope({
+    secretHex: process.env.TEST_CHANNEL_SECRET, sender: 'Burst', message: created.code,
+    messageHash: 'BAD0C0DE12121212', timestamp: 1760000050,
+  });
+  const socket = new WebSocket(baseUrl.replace('http:', 'ws:'));
+  const frames = [];
+  socket.on('message', (bytes) => frames.push(JSON.parse(bytes)));
+  try {
+    await once(socket, 'message', { signal: AbortSignal.timeout(2000) });
+    frames.length = 0; // Skip this client's initial snapshot.
+    const final = new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('missing final snapshot')), 3500);
+      socket.on('message', () => {
+        const last = frames.at(-1).data.observerDirectory.find((observer) => observer.key === key);
+        if (last?.name === 'Final') {
+          clearTimeout(deadline);
+          resolve();
+        }
+      });
+    });
+    for (let i = 0; i < 8; i++) {
+      ingestMqttMessage(`meshcore/LAB/${key}/packets`, Buffer.from(JSON.stringify(packet)));
+    }
+    status('Final');
+    await final;
+    assert.ok(frames.length <= 2, `expected at most a leading and trailing snapshot, got ${frames.length}`);
+    assert.ok(frames.every((frame) => frame.type === 'snapshot' && !JSON.stringify(frame).includes(created.id)));
+    const session = await (await fetch(`${baseUrl}/api/sessions/${created.id}`)).json();
+    assert.equal(session.receipts[0].count, 8);
+  } finally {
+    socket.terminate();
+  }
 });
 
 test('packet path distance is estimated from located observer hops', async () => {
@@ -597,7 +774,7 @@ test('packet activity is persisted for dynamic observer ranking', async () => {
     `meshcore/BOS/${observerKey}/packets`,
     Buffer.from(JSON.stringify(envelope)),
   );
-  flushScheduledWrites();
+  await flushScheduledWrites();
 
   const stored = JSON.parse(fs.readFileSync(observerActivityFile, 'utf8'));
   const dayKey = new Date().toISOString().slice(0, 10);

@@ -58,7 +58,7 @@ for (const setting of ['', 'false', 'true']) {
         assert.equal(first.code, '${prefix}-' + 'AB'.repeat(8).slice(0, length));
         const collision = await create({ codeLength: length });
         assert.equal(collision.status, 503);
-        flushScheduledWrites();
+        await flushScheduledWrites();
         const saved = JSON.parse(fs.readFileSync(process.env.RESULTS_FILE, 'utf8'));
         assert.ok(saved.sessions.some(s => s.code === legacy.code));
         assert.ok(saved.sessions.some(s => s.code.length === ${prefix.length + 1} + length));
@@ -87,7 +87,7 @@ for (const setting of ['', 'false', 'true']) {
         }
         await new Promise(resolve => reloaded.server.close(resolve));
       } finally {
-        flushScheduledWrites();
+        await flushScheduledWrites();
         await new Promise(resolve => server.close(resolve));
         fs.rmSync(dir, { recursive: true, force: true });
       }

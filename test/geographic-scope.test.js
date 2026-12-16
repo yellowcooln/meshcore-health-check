@@ -43,7 +43,7 @@ async function fixture(overrides, run) {
     await run({ mod, dir, url, bootstrap: async () => (await fetch(`${url}/api/bootstrap`)).json(),
       create: (body = {}) => fetch(`${url}/api/sessions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
   } finally {
-    if (mod) { mod.flushScheduledWrites(); await new Promise((resolve) => mod.server.close(resolve)); }
+    if (mod) { await mod.flushScheduledWrites(); await new Promise((resolve) => mod.server.close(resolve)); }
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -70,7 +70,7 @@ test('scope retains historical out-of-scope targets, receipts and scores across 
   assert.equal(session.healthPercent, 100);
   assert.equal(session.receipts.length, 1);
   await create();
-  mod.flushScheduledWrites();
+  await mod.flushScheduledWrites();
   const retained = JSON.parse(fs.readFileSync(path.join(dir, 'results.json'))).sessions.find((s) => s.id === 'historical');
   assert.deepEqual(retained.expectedObserverKeys, [keys[1]]);
   assert.equal(retained.receipts.length, 1);
@@ -90,7 +90,7 @@ test('group scope filters directory, hierarchy, dynamic defaults and new session
   const session = await response.json();
   assert.deepEqual(session.expectedObservers.map((o) => o.key), [keys[0]]);
   assert.equal(session.allowlistEnabled, true);
-  mod.flushScheduledWrites();
+  await mod.flushScheduledWrites();
   const stored = JSON.parse(fs.readFileSync(path.join(dir, 'observers.json')));
   assert.ok(stored[keys[1]], 'out-of-scope MQTT metadata remains persisted');
 }));

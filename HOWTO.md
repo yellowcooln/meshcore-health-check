@@ -139,7 +139,7 @@ cp .env.example .env
 See [ENVIRONMENT.md](ENVIRONMENT.md) for the full variable reference.
 
 The dark coverage map uses OpenFreeMap by default; no API key is needed. MapLibre
-6.20.0 and its Leaflet bridge are served locally as ordered modules, including
+6.22.0 and its Leaflet bridge are served locally as ordered modules, including
 the self-contained same-origin module worker. The PWA precaches its exact
 versioned URL for offline worker loading. The browser fetches the style,
 tiles, sprites and fonts from `tiles.openfreemap.org`. Light mode uses
@@ -186,6 +186,55 @@ docker compose up -d --build
 ```
 
 5. Open `http://localhost:3090` or put the service behind your reverse proxy.
+
+## Upgrading to v1.5.0
+
+Keep the existing `.env`, Compose overrides, logo mounts and persistent data.
+No configuration changes or data migration are required. For a source install,
+check out the v1.5.0 revision and run `docker compose build mesh-health-check`.
+For an image-only install, select the v1.5.0 tag once published and run
+`docker compose pull mesh-health-check` instead. In either case, recreate with
+`docker compose up -d --no-build --pull never --force-recreate mesh-health-check`.
+Verify that `/api/bootstrap` reports `site.version: 1.5.0`. Reload open tabs and
+installed apps after the service worker activates to pick up the new refresh logic.
+
+Receipt counts still include repeated observations. Live snapshots are grouped
+at most once per second, with a final update after a burst. Expired results
+stay in tab history until retention ends without continuing to poll the server.
+
+## Performance and recovery
+
+The dashboard requests a compact bootstrap (`X-Mesh-Stream: 2`) and connects
+with `?stream=2`. The server sends a complete baseline, then ordered changes
+and a heartbeat at least every ten seconds under normal load. A new baseline
+replaces older state on reconnect. A missing revision triggers a resync. A
+silent connection falls back to HTTP after about 20 seconds. Keep WebSocket
+upgrades and query strings enabled at the proxy. Legacy clients can still
+request the original bootstrap and full WebSocket snapshots. Session data is
+fetched separately. Protected dashboards keep checking `/api/access` while
+live; shared results remain read-only.
+
+The background writer batches changes for 250 ms and serializes one batch at
+a time. New changes arriving during a write remain pending. Each affected file
+is still replaced as a complete JSON document. A save failure is logged and
+retried. Check permissions and free space if `[storage]` warnings repeat.
+Stop normally to drain pending writes. A forced kill or power loss can lose
+unsaved changes. Preserve a stopped copy of `data/` before upgrading. To roll
+back, restore the prior image and recreate the service with the same mounts.
+
+To exercise the performance path from a source checkout with Node 24, run:
+
+```bash
+npm ci
+npm run benchmark
+```
+
+The probe uses temporary files, synthetic packet observations and loopback
+HTTP/WebSocket clients, not a live broker, radio or operator data. It asserts
+receipt and retained session counts on disk and reports the initial and
+subsequent save times, HTTP latency, process RSS and uncompressed payload
+bytes. Compare runs on the same hardware and storage; these timings are not
+production guarantees. `npm run benchmark -- --small` uses the CI fixture.
 
 ## Upgrading to v1.4.3
 
@@ -661,7 +710,7 @@ The following runtime details accompany the deployment instructions.
 - `CORESCOPE_URL` changes the matched message-hash link to CoreScope
   `#/packets/<hash>` routes.
 - Dark maps default to keyless OpenFreeMap via locally served MapLibre GL JS
-  6.20.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
+  6.22.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
   `tiles.openfreemap.org`; full provider/data attribution stays visible.
   `CARTO_BASEMAP_KEY` optionally selects CARTO Dark Matter raster tiles instead.
   Those tile images send only the site origin for CARTO hostname authorization;
@@ -677,9 +726,10 @@ The following runtime details accompany the deployment instructions.
 
 ### Runtime and dependency maintenance
 
-MapLibre is pinned to 6.20.0, retaining the attribution sanitizer fix for
+MapLibre is pinned to 6.22.0, retaining the attribution sanitizer fix for
 GHSA-jrc7-96c5-q579. Its ESM renderer and self-contained native module worker
-are served locally; the loader initializes the Leaflet bridge before the app.
+are served locally. The keyless dark map loads the renderer on demand,
+then initializes the Leaflet bridge.
 The PWA precaches the exact versioned worker URL; the deprecated empty shared
 module is no longer needed. External map resources are not cached for offline use.
 Same-origin workers need neither `blob:` nor `unsafe-eval` CSP permissions.
