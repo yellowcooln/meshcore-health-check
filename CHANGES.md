@@ -23,8 +23,11 @@
   still caches the renderer and its worker for offline use
 - added an offline benchmark for larger observer directories, retained results,
   receipt bursts and WebSocket delivery (`npm run benchmark`)
-- updated MapLibre GL JS to 6.21.0 and Playwright to 1.65.2. Refreshed the PWA
-  cache for the dashboard and the matching offline map worker
+- updated ws to 8.23.2 to fix two denial-of-service issues involving memory
+  exhaustion and an uncaught exception
+- updated MapLibre GL JS to 6.22.0 and refreshed the PWA cache so installed
+  dashboards can load the matching map worker offline
+- updated the Playwright browser test suite to 1.66.0
 - no new environment settings or data migration
 
 ## v1.4.3
