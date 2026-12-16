@@ -23,8 +23,10 @@
   still caches the renderer and its worker for offline use
 - added an offline benchmark for larger observer directories, retained results,
   receipt bursts and WebSocket delivery (`npm run benchmark`)
-- updated ws to 8.23.2 to fix two denial-of-service issues involving memory
-  exhaustion and an uncaught exception
+- updated MQTT.js to 5.18.0 for safer handling of invalid broker responses,
+  oversized fields and rejected QoS 1 messages
+- updated ws to 8.23.3 to fix WebSocket handshake and compression handling
+  and address two denial-of-service vulnerabilities
 - updated MapLibre GL JS to 6.22.0 and refreshed the PWA cache so installed
   dashboards can load the matching map worker offline
 - updated the Playwright browser test suite to 1.66.0
