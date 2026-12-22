@@ -1559,8 +1559,10 @@ function ensureObserverMap() {
 }
 
 function openStreetMapLayer() {
-  return window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  return window.L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
+    // OSM requires a Referer. Keep share IDs and query strings out of it.
+    referrerPolicy: 'strict-origin',
     attribution: '&copy; OpenStreetMap contributors',
   });
 }

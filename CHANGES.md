@@ -1,5 +1,14 @@
 # Changes
 
+## v1.5.1
+
+- fixed OpenStreetMap tiles showing "Access blocked" in light mode and when
+  the dark map falls back to OpenStreetMap. Tile requests now use
+  `tile.openstreetmap.org` and send only the site's origin, never a share ID
+  or query string. Thanks to [@tek126](https://github.com/tek126) for reporting
+  [#96](https://github.com/yellowcooln/meshcore-health-check/issues/96) and
+  tracing the problem to the missing `Referer` header.
+
 ## v1.5.0
 
 - fixed session refresh stalls during bursts of observer reports ([#91](https://github.com/yellowcooln/meshcore-health-check/issues/91)).

@@ -157,8 +157,10 @@ CARTO_BASEMAP_KEY=your-carto-key
 
 The key is intentionally visible in browser tile requests, so do not reuse it
 outside this project. Clear it to return to the default OpenFreeMap dark map.
-CARTO tile images explicitly use `strict-origin` referrer policy so authorized
-keys receive the site origin, but not dashboard/share paths or query strings.
+OpenStreetMap and CARTO tile images use `strict-origin` to send only the
+site origin, not dashboard paths, share IDs or query strings. This meets the
+[OpenStreetMap tile policy](https://operations.osmfoundation.org/policies/tiles/)
+and lets CARTO verify the hostname for authorized keys.
 Other resources retain the app's global `no-referrer` policy. Version 1.3.9
 omitted this tile-specific policy and can receive HTTP 403 from CARTO even
 with a correctly configured key. Upgrade/rebuild the app rather than rotating
@@ -186,6 +188,23 @@ docker compose up -d --build
 ```
 
 5. Open `http://localhost:3090` or put the service behind your reverse proxy.
+
+## Upgrading to v1.5.1
+
+Keep your existing `.env`, Compose overrides and data. No new settings or data
+migration are required. Check that an old `app.js` bind mount will not hide the fix.
+
+- From source, check out v1.5.1 and run `docker compose build mesh-health-check`.
+- For a prebuilt image, select the v1.5.1 tag once published and run
+  `docker compose pull mesh-health-check`.
+
+Recreate with `docker compose up -d --no-build --pull never --force-recreate mesh-health-check`.
+Check that `/api/bootstrap` reports `site.version: 1.5.1`. Reload open tabs and
+installed apps after the new service worker activates. Switch to light mode and
+check that the map shows geography rather than "Access blocked". If your proxy
+adds its own Content Security Policy, allow `https://tile.openstreetmap.org` in
+`img-src`; a subdomain wildcard alone does not match it. Keep the global
+`no-referrer` policy in place.
 
 ## Upgrading to v1.5.0
 
@@ -713,11 +732,11 @@ The following runtime details accompany the deployment instructions.
   6.22.0 and Leaflet bridge 0.1.4. Style, tiles, sprites and fonts come from
   `tiles.openfreemap.org`; full provider/data attribution stays visible.
   `CARTO_BASEMAP_KEY` optionally selects CARTO Dark Matter raster tiles instead.
-  Those tile images send only the site origin for CARTO hostname authorization;
-  other requests retain the global no-referrer policy.
 - Light maps use OpenStreetMap raster tiles, also used as the fallback when
   WebGL or the vector provider fails. Leaflet markers, popups and nearby controls
   remain available. The PWA caches local renderer assets, not external map tiles.
+- OpenStreetMap and CARTO tile requests send only the site origin as `Referer`.
+  Other requests retain the global `no-referrer` policy.
 - `DISTANCE_UNIT=mi` or `DISTANCE_UNIT=km` controls packet distance labels,
   nearby distances, and search radii. Browser location accuracy uses the configured distance unit.
 

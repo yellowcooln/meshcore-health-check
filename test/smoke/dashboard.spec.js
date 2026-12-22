@@ -678,7 +678,7 @@ function mapBootstrap(observerDirectory, cartoBasemapKey = 'test-carto-key') {
       eyebrow: 'MeshCore Observer Coverage',
       headline: 'Check your mesh reach.',
       description: 'Generate a test code, send it to the configured channel, and watch observer coverage build in real time.',
-      version: '1.5.0',
+      version: '1.5.1',
       repoUrl: 'https://github.com/yellowcooln/meshcore-health-check',
       changesUrl: 'https://github.com/yellowcooln/meshcore-health-check/blob/main/CHANGES.md',
     },
@@ -1102,6 +1102,27 @@ test('changing the observer selection updates the target and regenerates the unu
   await expect(page.locator('#expected-source')).toContainText('Custom set');
 });
 
+async function captureOsmTiles(page) {
+  const requests = [];
+  // Intercept legacy subdomains too, so a regression fails without contacting OSM.
+  await page.route(/^https:\/\/(?:[^./]+\.)?tile\.openstreetmap\.org\//, async (route) => {
+    const request = route.request();
+    requests.push({ url: request.url(), referer: await request.headerValue('referer') });
+    await route.abort();
+  });
+  return requests;
+}
+
+async function expectOsmTiles(page, requests) {
+  await expect.poll(() => requests.length).toBeGreaterThan(0);
+  const origin = `${new URL(page.url()).origin}/`;
+  for (const request of requests) {
+    expect(request.referer).toBe(origin);
+    expect(request.url).toMatch(/^https:\/\/tile\.openstreetmap\.org\/\d+\/\d+\/\d+\.png$/);
+  }
+  await expect(page.locator('#observer-map img.leaflet-tile').first()).toHaveAttribute('referrerpolicy', 'strict-origin');
+}
+
 test('light mode defers vector assets and ignores late renderer loads after a theme change', async ({ page }) => {
   const target = mapObserver(MAP_TEST_KEYS.target, 'Map target', 42, -71, 'Test');
   await page.addInitScript(() => localStorage.setItem('mesh-health-check-ui-theme', 'light'));
@@ -1110,7 +1131,7 @@ test('light mode defers vector assets and ignores late renderer loads after a th
     const url = new URL(request.url());
     if (url.pathname.startsWith('/vendor/maplibre')) assets.push(url.pathname);
   });
-  await page.route('https://*.tile.openstreetmap.org/**', route => route.abort());
+  await page.route('https://tile.openstreetmap.org/**', route => route.abort());
   await page.route('https://tiles.openfreemap.org/styles/dark', route => route.fulfill({ json: {
     version: 8, sources: {}, layers: [{ id: 'bg', type: 'background' }],
   } }));
@@ -1152,16 +1173,24 @@ test('coverage map omits observers with 0,0 coordinates', async ({ page }) => {
   await expect(page.locator('#observer-map .leaflet-marker-icon')).toHaveCount(1);
 });
 
-test('CARTO tiles send only the origin while the dashboard retains no-referrer', async ({ page }) => {
+test('shared results send only the origin to OpenStreetMap, not the share ID or query', async ({ page, request }) => {
+  const session = await request.post('/api/sessions', { data: {} });
+  expect(session.status()).toBe(201);
+  const { sharePath } = await session.json();
+  expect(sharePath).toMatch(/^\/share\/.+/);
+  await page.addInitScript(() => localStorage.setItem('mesh-health-check-ui-theme', 'light'));
+  const osmRequests = await captureOsmTiles(page);
+  const response = await page.goto(`${sharePath}?private=referrer-regression`);
+  expect(response.headers()['referrer-policy']).toBe('no-referrer');
+  await expectOsmTiles(page, osmRequests);
+});
+
+test('CARTO and OSM tiles send only the origin while the dashboard retains no-referrer', async ({ page }) => {
   const target = mapObserver(MAP_TEST_KEYS.target, 'Target Observer', 42.3601, -71.0589, 'BOS');
   const cartoRequests = [];
-  const osmReferrers = [];
+  const osmRequests = await captureOsmTiles(page);
   await page.route('https://*.basemaps.cartocdn.com/**', async (route) => {
     cartoRequests.push({ url: route.request().url(), referer: await route.request().headerValue('referer') });
-    await route.abort();
-  });
-  await page.route('https://*.tile.openstreetmap.org/**', async (route) => {
-    osmReferrers.push(await route.request().headerValue('referer'));
     await route.abort();
   });
 
@@ -1179,8 +1208,7 @@ test('CARTO tiles send only the origin while the dashboard retains no-referrer',
   await expect(page.locator('#observer-map img.leaflet-tile').first()).toHaveAttribute('referrerpolicy', 'strict-origin');
 
   await page.locator('#ui-theme-toggle').click();
-  await expect.poll(() => osmReferrers.length).toBeGreaterThan(0);
-  expect(osmReferrers.every((referer) => referer === null)).toBe(true);
+  await expectOsmTiles(page, osmRequests);
 });
 
 test('keyless dark map renders with real MapLibre and releases canvases on theme changes', async ({ page }) => {
@@ -1245,7 +1273,7 @@ for (const failure of ['unsupported WebGL', 'bridge factory', 'renderer construc
   test(`dark map falls back to OSM after ${failure} failure without losing Leaflet interactions`, async ({ page }) => {
     const target = mapObserver(MAP_TEST_KEYS.target, 'Fallback Observer', 42.3601, -71.0589, 'BOS');
     const errors = [];
-    const osmRequests = [];
+    const osmRequests = await captureOsmTiles(page);
     page.on('pageerror', (error) => errors.push(error.message));
     if (failure === 'unsupported WebGL') {
       await page.addInitScript(() => {
@@ -1277,16 +1305,12 @@ for (const failure of ['unsupported WebGL', 'bridge factory', 'renderer construc
     await page.route('https://tiles.openfreemap.org/**', (route) => failure === 'provider'
       ? route.fulfill({ status: 503, body: 'Provider unavailable' })
       : route.fulfill({ json: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#101820' } }] } }));
-    await page.route('https://*.tile.openstreetmap.org/**', (route) => {
-      osmRequests.push(route.request().url());
-      return route.abort();
-    });
     await captureMap(page);
     await openMockMapSession(page, [target], [target], '');
     if (failure === 'renderer construction' || failure === 'bridge factory') {
       await expect.poll(() => page.evaluate(() => window.__failureInjected)).toBe(true);
     }
-    await expect.poll(() => osmRequests.length).toBeGreaterThan(0);
+    await expectOsmTiles(page, osmRequests);
     await expect(page.locator('#observer-map canvas')).toHaveCount(0);
     await expect(page.locator('#observer-map .leaflet-gl-layer')).toHaveCount(0);
     await expect(page.locator('#observer-map .leaflet-marker-icon')).toHaveCount(1);

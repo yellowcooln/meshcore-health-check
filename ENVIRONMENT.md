@@ -71,10 +71,12 @@ External map resources are not cached by the app's service worker.
 
 If choosing CARTO instead, keep its project key in `.env`, not Git. The key is
 visible in browser tile request URLs, so scope it to the deployment hostnames.
-Only CARTO tile images use `referrerPolicy: strict-origin`: CARTO receives the
-site origin needed for hostname authorization, never the dashboard/share path
-or query string. The global `Referrer-Policy: no-referrer` remains unchanged
-for other resources and links. No reverse-proxy header changes are required.
+OpenStreetMap and CARTO tile images use `referrerPolicy: strict-origin` for
+OpenStreetMap's tile policy and CARTO's hostname authorization. Both receive
+only the site origin, never a dashboard path, share ID or query string.
+Other resources and links retain the global `Referrer-Policy: no-referrer`.
+If your proxy sets a separate `img-src` policy, allow `https://tile.openstreetmap.org`
+for light maps and fallbacks.
 
 ## Storage
 

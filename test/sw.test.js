@@ -157,6 +157,7 @@ test('PWA update uses a distinct cache and bypasses stale HTTP assets during ins
   assert.notEqual(name, 'mesh-health-check-pwa-v1.4.4-maplibre-28');
   assert.notEqual(name, 'mesh-health-check-pwa-v1.4.4-session-refresh-29');
   assert.notEqual(name, 'mesh-health-check-pwa-v1.5.0-stream-30');
-  assert.equal(name, 'mesh-health-check-pwa-v1.5.0-maplibre-31');
+  assert.notEqual(name, 'mesh-health-check-pwa-v1.5.0-maplibre-31');
+  assert.equal(name, 'mesh-health-check-pwa-v1.5.1-osm-32');
   assert.ok(assets.every((request) => request.cache === 'reload'));
 });

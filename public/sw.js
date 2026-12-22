@@ -1,5 +1,5 @@
 // Asset revision is independent of the release version; bump for shell changes.
-const CACHE_NAME = 'mesh-health-check-pwa-v1.5.0-maplibre-31';
+const CACHE_NAME = 'mesh-health-check-pwa-v1.5.1-osm-32';
 const CORE_ASSETS = [
   '/',
   '/app',

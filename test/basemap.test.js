@@ -18,6 +18,18 @@ test('keyless sites advertise a dark basemap', async () => {
   assert.equal(bootstrap.map.darkBasemapAvailable, true);
 });
 
+test('dashboard and share CSP allow the canonical OSM tile host without a wildcard', async () => {
+  for (const path of ['/app', '/share/map-session']) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    const csp = response.headers.get('content-security-policy');
+    const images = csp.split('; ').find((rule) => rule.startsWith('img-src ')).split(' ');
+    assert.ok(images.includes('https://tile.openstreetmap.org'));
+    assert.ok(!images.includes('https://*.tile.openstreetmap.org'));
+  }
+});
+
 test('dashboard and shared results serve pinned local module renderer assets', async () => {
   for (const asset of [
     '/map-renderer.js',

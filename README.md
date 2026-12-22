@@ -102,7 +102,7 @@ docker compose up -d --no-build mesh-health-check
 
 Open **http://localhost:3090**, or use your server's address. Keep the published port on a trusted network or behind your reverse proxy. In Docker, `MQTT_HOST=localhost` points at this container, not a broker on the host; use a reachable broker address or a service name on a shared network.
 
-No map key is required: dark maps use OpenFreeMap, with OpenStreetMap for light maps and fallback. External tiles still need network access. See the [deployment guide](./HOWTO.md#setup) for optional mounts and hosting details.
+No map key is required: dark maps use OpenFreeMap, with OpenStreetMap for light maps and fallback. External tiles still need network access. OpenStreetMap and optional CARTO tiles receive only the site origin as `Referer`, never the page path or query string. See the [deployment guide](./HOWTO.md#setup) for optional mounts and hosting details.
 
 ### Build from source instead
 
@@ -154,7 +154,7 @@ docker compose pull mesh-health-check
 docker compose up -d --no-build --pull never --force-recreate mesh-health-check
 ```
 
-Recreation also reloads `.env`. **A plain `docker compose restart` does not.** Follow the [upgrade checklist](./HOWTO.md#upgrading-to-v142) for source-build steps and compatibility checks.
+Recreation also reloads `.env`. **A plain `docker compose restart` does not.** Follow the [upgrade checklist](./HOWTO.md#upgrading-to-v151) for source-build steps and compatibility checks.
 
 Inspect startup and ingestion without creating a test session:
 
