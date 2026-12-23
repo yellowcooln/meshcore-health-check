@@ -16,7 +16,7 @@
     "dev": "node --watch server.js"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0"
+    "@playwright/test": "^1.66.1"
   },
   "dependencies": {
     "@maplibre/maplibre-gl-leaflet": "0.1.4",
