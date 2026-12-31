@@ -12,6 +12,7 @@ for (const [fixture, oldCache] of [
   ['sw-session-refresh-29.js', 'mesh-health-check-pwa-v1.4.4-session-refresh-29'],
   ['sw-stream-30.js', 'mesh-health-check-pwa-v1.5.0-stream-30'],
   ['sw-maplibre-31.js', 'mesh-health-check-pwa-v1.5.0-maplibre-31'],
+  ['sw-osm-32.js', 'mesh-health-check-pwa-v1.5.1-osm-32'],
 ]) {
   test(`prior PWA ${fixture} upgrades the shell and caches every local vector asset`, async ({ browser }) => {
     const previousWorker = await fs.readFile(new URL(`../fixtures/${fixture}`, import.meta.url), 'utf8');
@@ -67,15 +68,15 @@ for (const [fixture, oldCache] of [
       upgraded = true;
       await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update());
       await expect.poll(() => page.evaluate(() => caches.keys()), { timeout: 15000 }).toEqual([
-        'mesh-health-check-pwa-v1.5.1-osm-32',
+        'mesh-health-check-pwa-v1.5.1-maplibre-33',
       ]);
       const cached = await page.evaluate(async () => {
-        const cache = await caches.open('mesh-health-check-pwa-v1.5.1-osm-32');
+        const cache = await caches.open('mesh-health-check-pwa-v1.5.1-maplibre-33');
         return { paths: (await cache.keys()).map((request) => { const url = new URL(request.url); return url.pathname + url.search; }), shell: await (await cache.match('/app')).text() };
       });
       expect(cached.paths).toEqual(expect.arrayContaining([
         '/map-renderer.js', '/vendor/maplibre/maplibre-gl.mjs',
-        '/vendor/maplibre/maplibre-gl-worker.mjs?v=6.22.0',
+        '/vendor/maplibre/maplibre-gl-worker.mjs?v=6.23.1',
         '/vendor/maplibre/maplibre-gl.css', '/vendor/maplibre-leaflet/leaflet-maplibre-gl.js',
       ]));
       expect(cached.paths).not.toContain('/vendor/maplibre/maplibre-gl-shared.mjs');
@@ -83,7 +84,7 @@ for (const [fixture, oldCache] of [
       expect(cached.shell).toContain('id="meshcore-scopes"');
       const source = await fs.readFile(new URL('../../public/app.js', import.meta.url), 'utf8');
       expect(await page.evaluate(async () => (await caches.match('/app.js')).text())).toBe(source);
-      expect(await page.evaluate(async () => (await (await caches.open('mesh-health-check-pwa-v1.5.1-osm-32')).keys()).every((r) => new URL(r.url).origin === location.origin))).toBe(true);
+      expect(await page.evaluate(async () => (await (await caches.open('mesh-health-check-pwa-v1.5.1-maplibre-33')).keys()).every((r) => new URL(r.url).origin === location.origin))).toBe(true);
       // Fetch through the controlling worker; a page route mock cannot inject worker network failures.
       await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
       const readAsset = () => page.evaluate(async () => {
@@ -99,7 +100,7 @@ for (const [fixture, oldCache] of [
       // Never requested before going offline: install must have warmed this exact query key.
       const workerSource = await fs.readFile(new URL('../../node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs', import.meta.url), 'utf8');
       expect(await page.evaluate(async () => {
-        const response = await fetch('/vendor/maplibre/maplibre-gl-worker.mjs?v=6.22.0');
+        const response = await fetch('/vendor/maplibre/maplibre-gl-worker.mjs?v=6.23.1');
         return { status: response.status, body: await response.text() };
       })).toEqual({ status: 200, body: workerSource });
       for (const path of ['/missing.js', '/missing.mjs', '/missing.css']) {
