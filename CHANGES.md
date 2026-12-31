@@ -8,6 +8,10 @@
   or query string. Thanks to [@tek126](https://github.com/tek126) for reporting
   [#96](https://github.com/yellowcooln/meshcore-health-check/issues/96) and
   tracing the problem to the missing `Referer` header.
+- updated MapLibre GL JS to 6.23.1 and refreshed the installed app cache so
+  the renderer and its worker upgrade together.
+- updated ws to 8.23.4 for two denial-of-service fixes, MQTT to 5.18.1,
+  MeshCore Decoder to 0.4.0 and Playwright to 1.66.1.
 
 ## v1.5.0
 
